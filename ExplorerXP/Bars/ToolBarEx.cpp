@@ -433,7 +433,8 @@ void CToolBarEx::UpdateParentBandInfo()
     // Modify parent band info accordingly
     REBARBANDINFO rbbi;
     rbbi.cbSize     = sizeof( rbbi );
-    rbbi.fMask      = RBBIM_CHILDSIZE | RBBIM_IDEALSIZE;
+    rbbi.fMask      = RBBIM_CHILDSIZE | RBBIM_IDEALSIZE | RBBIM_SIZE;
+    rbbi.cx         = cxIdeal;
     rbbi.cxIdeal    = cxIdeal;
     rbbi.cxMinChild = 0;
     rbbi.cyMinChild = cyChild;

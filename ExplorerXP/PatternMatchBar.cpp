@@ -13,16 +13,18 @@
 
 #include "stdafx.h"
 #include "PatternMatchBar.h"
+#include "globals.h"
+#include "ExplorerXPView.h"
 
 
-CPatternMatchBar::CPatternMatchBar(CWnd* pParent /*=NULL*/) : CDialogBar() {
+CPatternMatchBar::CPatternMatchBar(CWnd* pParent /*=NULL*/)
+    : CDialogBar(), m_bUpdating(false) {
     //{{AFX_DATA_INIT(CPatternMatchBar)
     // NOTE: the ClassWizard will add member initialization here
     //}}AFX_DATA_INIT
 }
 
 LRESULT CPatternMatchBar::OnInitDialog(WPARAM wParam, LPARAM lParam) {
-    // BOOL bRet = HandleInitDialog(wParam, lParam);
     Default();
     if (!UpdateData(FALSE)) {
         TRACE0("Warning: UpdateData failed during dialog init.\n");
@@ -30,16 +32,18 @@ LRESULT CPatternMatchBar::OnInitDialog(WPARAM wParam, LPARAM lParam) {
 
     ModifyStyle(0, WS_CLIPCHILDREN);
 
-    //m_Address.Init(0, 300);
-    //m_Address.SetFolder(NULL);
-    return TRUE; // return TRUE unless you set the focus to a control
-                 // EXCEPTION: OCX Property Pages should return FALSE
+    if (m_PatternEdit.GetSafeHwnd()) {
+        m_PatternEdit.SendMessage(EM_SETCUEBANNER, FALSE, (LPARAM)L"Filter...");
+    }
+
+    return TRUE;
 }
 
 void CPatternMatchBar::DoDataExchange(CDataExchange* pDX) {
     CDialogBar::DoDataExchange(pDX);
     //{{AFX_DATA_MAP(CPatternMatchBar)
-    //DDX_Control(pDX, IDC_ADDRESS, m_Address);
+    DDX_Control(pDX, IDC_PATTERN, m_PatternEdit);
+    DDX_Control(pDX, IDC_PATTERN_CLEAR, m_ClearBtn);
     //}}AFX_DATA_MAP
 }
 
@@ -47,56 +51,120 @@ BEGIN_MESSAGE_MAP(CPatternMatchBar, CDialogBar)
     //{{AFX_MSG_MAP(CPatternMatchBar)
     ON_MESSAGE(WM_INITDIALOG, OnInitDialog)
     ON_WM_SIZE()
+    ON_EN_CHANGE(IDC_PATTERN, OnChangePattern)
+    ON_BN_CLICKED(IDC_PATTERN_CLEAR, OnClearPattern)
     //}}AFX_MSG_MAP
 END_MESSAGE_MAP()
 
 /////////////////////////////////////////////////////////////////////////////
 // CPatternMatchBar message handlers
 
+void CPatternMatchBar::OnUpdateCmdUI(CFrameWnd* /*pTarget*/, BOOL /*bDisableIfNoHandler*/) {
+    UpdateDialogControls(this, FALSE);
+}
+
 void CPatternMatchBar::OnSize(UINT nType, int cx, int cy) {
     CDialogBar::OnSize(nType, cx, cy);
 
     CWnd* pWnd = GetDlgItem(IDC_PATTERN);
+    CWnd* pClearBtn = GetDlgItem(IDC_PATTERN_CLEAR);
 
     if (!pWnd)
         return;
 
     CRect rcAddr;
-
     CRect rcClient;
     GetClientRect(rcClient);
 
     pWnd->GetWindowRect(rcAddr);
-
     ScreenToClient(rcAddr);
 
-    int width = rcClient.Width() - rcAddr.left;
-
+    int btnWidth = pClearBtn ? rcAddr.Height() : 0;
+    int spacing = pClearBtn ? 2 : 0;
+    int width = max(0, rcClient.Width() - 8 - btnWidth - spacing);
     int yPos = (rcClient.Height() - rcAddr.Height()) / 2;
 
+    pWnd->MoveWindow(4, yPos, width, rcAddr.Height());
 
-    //pWnd->MoveWindow(rcAddr.left, rcAddr.top, width, rcAddr.Height());
-    pWnd->MoveWindow(4, yPos, width - 4, rcAddr.Height());
+    if (pClearBtn) {
+        pClearBtn->MoveWindow(4 + width + spacing, yPos, btnWidth, rcAddr.Height());
+    }
 }
 
+void CPatternMatchBar::OnClearPattern() {
+    if (::IsWindow(m_PatternEdit.GetSafeHwnd())) {
+        m_PatternEdit.SetWindowText(EMPTYSTR);
+        OnChangePattern();
+    }
+}
 
-//void CPatternMatchBar::OnMove(int x, int y)
-//{
-//    UNREFERENCED_PARAMETER(x);
-//    UNREFERENCED_PARAMETER(y);
-//
-//    Invalidate();
-//}
-//
-//void CPatternMatchBar::SetFolder(const TCHAR* folder) {
-//    m_Address.SetFolder(folder);
-//    m_Address.Invalidate();
-//}
-//
-//void CPatternMatchBar::FocusOnAddress() {
-//    m_Address.SetFocus();
-//}
-//
-//void CPatternMatchBar::ShowDropDown() {
-//    m_Address.DisplayTree();
-//}
+void CPatternMatchBar::OnChangePattern() {
+    if (m_bUpdating)
+        return;
+
+    CString pattern = GetPattern();
+    CExplorerXPView* pView = GetCurrentView();
+    if (pView) {
+        pView->SetFilter(pattern);
+    }
+}
+
+CString CPatternMatchBar::GetPattern() const {
+    CString pattern;
+    if (::IsWindow(m_PatternEdit.GetSafeHwnd())) {
+        m_PatternEdit.GetWindowText(pattern);
+    }
+    return pattern;
+}
+
+void CPatternMatchBar::SetPattern(const TCHAR* pattern) {
+    if (!::IsWindow(m_PatternEdit.GetSafeHwnd()))
+        return;
+
+    CString current;
+    m_PatternEdit.GetWindowText(current);
+    CString target = pattern ? pattern : EMPTYSTR;
+    if (current == target)
+        return;
+
+    m_bUpdating = true;
+    m_PatternEdit.SetWindowText(target);
+    m_bUpdating = false;
+}
+
+void CPatternMatchBar::FocusOnPattern() {
+    if (::IsWindow(m_PatternEdit.GetSafeHwnd())) {
+        m_PatternEdit.SetFocus();
+        m_PatternEdit.SetSel(0, -1);
+    }
+}
+
+BOOL CPatternMatchBar::PreTranslateMessage(MSG* pMsg) {
+    if (pMsg->message == WM_KEYDOWN) {
+        if (pMsg->wParam == VK_ESCAPE) {
+            CString current = GetPattern();
+            if (!current.IsEmpty()) {
+                m_PatternEdit.SetWindowText(EMPTYSTR);
+            } else if (CExplorerXPView* pView = GetCurrentView()) {
+                pView->SetFocus();
+            }
+            return TRUE;
+        }
+
+        if (pMsg->wParam == VK_RETURN) {
+            if (CExplorerXPView* pView = GetCurrentView()) {
+                pView->SetFocus();
+            }
+            return TRUE;
+        }
+    }
+
+    if (pMsg->message >= WM_KEYFIRST && pMsg->message <= WM_KEYLAST) {
+        // Dispatch keyboard messages directly to the edit control (skip main frame accelerators)
+        ::TranslateMessage(pMsg);
+        ::DispatchMessage(pMsg);
+        return TRUE;
+    }
+
+    return CDialogBar::PreTranslateMessage(pMsg);
+}

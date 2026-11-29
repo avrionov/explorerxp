@@ -16,37 +16,43 @@
 
 #include "resource.h"
 
-class CPatternMatchBar :public CDialogBar
+class CPatternMatchBar : public CDialogBar
 {
 	// Construction
 public:
 	CPatternMatchBar(CWnd* pParent = NULL);   // standard constructor
-	//void SetFolder(const TCHAR* folder);
-	//void FocusOnAddress();
-	//void ShowDropDown();
+	CString GetPattern() const;
+	void SetPattern(const TCHAR* pattern);
+	void FocusOnPattern();
+
 	// Dialog Data
-		//{{AFX_DATA(CAddressBar)
+	//{{AFX_DATA(CPatternMatchBar)
 	enum { IDD = IDR_PATTERNMATCH };
-	//CComboBoxFolder	m_Address;
+	CEdit m_PatternEdit;
+	CButton m_ClearBtn;
 	//}}AFX_DATA
 
 
 // Overrides
 	// ClassWizard generated virtual function overrides
-	//{{AFX_VIRTUAL(CAddressBar)
+	//{{AFX_VIRTUAL(CPatternMatchBar)
+public:
+	virtual BOOL PreTranslateMessage(MSG* pMsg);
+	virtual void OnUpdateCmdUI(CFrameWnd* pTarget, BOOL bDisableIfNoHandler);
 protected:
 	virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV support
 	//}}AFX_VIRTUAL
 
 // Implementation
 protected:
+	bool m_bUpdating;
 
 	// Generated message map functions
-	//{{AFX_MSG(CAddressBar)
+	//{{AFX_MSG(CPatternMatchBar)
 	afx_msg LRESULT OnInitDialog(WPARAM, LPARAM);
 	afx_msg void OnSize(UINT nType, int cx, int cy);
-	//afx_msg BOOL OnEraseBkgnd(CDC* pDC);
-	//afx_msg void OnMove(int x, int y);
+	afx_msg void OnChangePattern();
+	afx_msg void OnClearPattern();
 	//}}AFX_MSG
 	DECLARE_MESSAGE_MAP()
 };

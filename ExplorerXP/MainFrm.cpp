@@ -235,19 +235,16 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 		return -1;		// fail to create
 	}
 
-	//if (!m_PatternMatchBar.Create(&m_wndReBar, IDR_PATTERNMATCH, CBRS_ALIGN_TOP, AFX_IDW_DIALOGBAR + 5))
-	//{
-	//	TRACE0("Failed to create dialogbar\n");
-	//	return -1;		// fail to create
-	//}
-
-	
+	if (!m_PatternMatchBar.Create(&m_wndReBar, IDR_PATTERNMATCH, CBRS_ALIGN_TOP, AFX_IDW_DIALOGBAR + 5))
+	{
+		TRACE0("Failed to create dialogbar\n");
+		return -1;		// fail to create
+	}
 
 	m_wndReBar.AddBar(&m_wndToolBar, 0, 0, RBBS_GRIPPERALWAYS, _T("&Toolbar"), false) ;
-	//m_wndReBar.AddBar(&m_PatternMatchBar, 0, 0, RBBS_GRIPPERALWAYS, _T("Pattern Bar"), false);
-	m_wndReBar.AddBar(&m_AddressBar, 0, 0, RBBS_GRIPPERALWAYS, _T("Address Bar"), false);
-	
 	m_wndToolBar.Init();
+	m_wndReBar.AddBar(&m_PatternMatchBar, 0, 0, RBBS_GRIPPERALWAYS, _T("Pattern Bar"), false);
+	m_wndReBar.AddBar(&m_AddressBar, 0, 0, RBBS_GRIPPERALWAYS | RBBS_BREAK, _T("Address Bar"), false);
 
 	
 	//m_wndReBar.AddBar(&m_wndToolBar, _T("&Toolbar"), NULL, RBBS_USECHEVRON |RBBS_GRIPPERALWAYS ) ;
@@ -373,10 +370,9 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
     {
         m_FolderBar.LoadState(sProfile);
 		m_Favorities.LoadState (sProfile);
-		m_wndReBar.LoadState(sProfile);
         LoadBarState(sProfile);
 		m_wndToolBar.LoadState(sProfile);
-		
+		m_wndReBar.LoadState(sProfile);
     }
 
 	m_bCallingSetClipboardViewer = TRUE;
@@ -857,6 +853,7 @@ void CMainFrame::OnClose()
 	
 	CString sProfile(_T("BarState"));
 	m_FolderBar.SaveState(sProfile);
+	m_Favorities.SaveState(sProfile);
 	m_wndReBar.SaveState(sProfile);
 	m_wndToolBar.SaveState (sProfile);
     SaveBarState(sProfile);	

@@ -199,12 +199,14 @@ void CViewer::ContextMenuOnHeader(CView *pView, CPoint &pt, NM_GRIDVIEW* pItem)
 	 if (result == 101)
 	 {
 		 m_pGridCtrl->AutoSizeColumn (pItem->iColumn, GVS_DATA);
+		 SaveState (GetTitle ());
 		 return;
 	 }
 
 	 if (result == 102)
 	 {
 		 m_pGridCtrl->AutoSizeColumns (GVS_DATA);
+		 SaveState (GetTitle ());
 		 return;
 	 }
 
@@ -212,22 +214,29 @@ void CViewer::ContextMenuOnHeader(CView *pView, CPoint &pt, NM_GRIDVIEW* pItem)
 	 {
 		 result --;
 		 DWORD mask = 1 << result;	
-		 DWORD state = m_State.m_Visible & mask;
-		 state = ~state;
-		 state = state & 0xFFFFFFFF;
-		 //m_State.m_Visible &= state;
-		 m_State.m_Visible = (( m_State.m_Visible & state) | state) | ( m_State.m_Visible & ~ mask);
+		 m_State.m_Visible ^= mask;
+		 m_State.m_Visible |= 1; // Column 0 is always visible
 		
 		 int newWidth = 0;
 		 
-		 if  ((mask & m_State.m_Visible) == mask) 
+		 if ((mask & m_State.m_Visible) == mask) 
 		 {
-			 if ( m_State.m_Widths[result] <= 1) m_State.m_Widths[result] = 70;
-			 newWidth =  m_State.m_Widths[result];
+			 if (m_State.m_Widths[result] <= 1)
+			 {
+				 DWORD defWidth = gFolderStateMan.GetDefault ().m_Widths[result];
+				 m_State.m_Widths[result] = (defWidth > 1) ? defWidth : 70;
+			 }
+			 newWidth = m_State.m_Widths[result];
 		 }
 					 
 		 if (m_pGridCtrl)
-			m_pGridCtrl->SetColumnWidth (result, newWidth);
+		 {
+			 m_pGridCtrl->SetColumnWidth (result, newWidth);
+			 if (ExpandLastColumn ())
+				 m_pGridCtrl->ExpandLastColumn ();
+			 m_pGridCtrl->Invalidate ();
+			 SaveState (GetTitle ());
+		 }
 	 }
 }
 
@@ -240,13 +249,14 @@ void CViewer::SetupGrid ()
 	m_pGridCtrl->SetSortColumn (m_State.m_nSortColumn);
 	m_pGridCtrl->SetSortAscending (m_State.m_bAscending);			
 
+	CFolderState defState = gFolderStateMan.GetDefault ();
 	for (unsigned int i = 0; i < m_Headers.size (); i++) 
 	{
 		DWORD mask = 1 << i;
 		if ((mask & m_State.m_Visible) == mask) 
 		{
-			if ( m_State.m_Widths[i] <= 1)
-				m_State.m_Widths[i] = 70;
+			if (m_State.m_Widths[i] <= 1)
+				m_State.m_Widths[i] = (defState.m_Widths[i] > 1) ? defState.m_Widths[i] : 70;
 
 			m_pGridCtrl->SetColumnWidth (i, m_State.m_Widths[i]);
 		}
@@ -268,6 +278,12 @@ void CViewer::OnClose ()
 
 void CViewer::SaveState(const TCHAR *name)
 {	
+	if (!name || !name[0] || !m_pGridCtrl)
+		return;
+
+	if (m_pGridCtrl->GetColumnCount() != static_cast<int>(m_Headers.size()))
+		return;
+
 	CFolderState state;
 	GetState (state);
 	gFolderStateMan.SaveState (name, state);
@@ -275,14 +291,17 @@ void CViewer::SaveState(const TCHAR *name)
 
 void CViewer::GetState (CFolderState &state)
 {
+	state.LimitedEq (m_State);
+
 	if (!m_pGridCtrl)
 		return;
 
-	if (m_pGridCtrl->GetColumnCount() == 0) return;
+	if (m_pGridCtrl->GetColumnCount() != static_cast<int>(m_Headers.size()))
+		return;
 
 	state.m_Visible = 0;
 	
-	size_t column_count = min(m_Headers.size(), m_pGridCtrl->GetColumnCount());
+	size_t column_count = m_Headers.size();
 
 	for (unsigned int i = 0; i < column_count; i++) 
 	{

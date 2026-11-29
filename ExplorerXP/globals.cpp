@@ -163,6 +163,8 @@ void SyncUI(const TCHAR *path) {
 
   CMainFrame *pFrame = ((CMainFrame *)AfxGetMainWnd());
   pFrame->m_AddressBar.SetFolder(path);
+  if (CExplorerXPView *pView = GetCurrentView())
+    pFrame->m_PatternMatchBar.SetPattern(pView->GetFilter());
   m_DriveTree.Find(path);
 }
 

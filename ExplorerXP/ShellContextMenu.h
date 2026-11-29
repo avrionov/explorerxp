@@ -54,12 +54,12 @@ private:
 	IShellFolder * m_psfFolder;
 	LPITEMIDLIST * m_pidlArray;		
 	static WNDPROC	m_pOldWndProc;
+	static IContextMenu2* m_pCtxMenu2;
+	static IContextMenu3* m_pCtxMenu3;
 
-	void InvokeCommand (LPCONTEXTMENU pContextMenu, UINT idCommand);	
+	void InvokeCommand (LPCONTEXTMENU pContextMenu, UINT idCommand, HWND hWnd = NULL, CPoint pt = CPoint(0, 0), LPCTSTR pszDir = NULL);	
 	BOOL GetContextMenu (void ** ppContextMenu);
-	HRESULT SHBindToParentEx (LPCITEMIDLIST pidl, REFIID riid, VOID **ppv, LPCITEMIDLIST *ppidlLast);
 	static LRESULT CALLBACK HookWndProc (HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT CALLBACK NewMenuHookWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
 	void FreePIDLArray (LPITEMIDLIST * pidlArray);	
 };
 

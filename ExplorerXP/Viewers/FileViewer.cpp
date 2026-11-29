@@ -16,6 +16,7 @@
 #include "ClipboardFiles.h"
 #include "Options.h"
 #include "FileShellAttributes.h"
+#include <shlwapi.h>
 
 #ifdef _DEBUG
 #undef THIS_FILE
@@ -34,7 +35,7 @@ struct SortByName {
   bool operator()(CFileInfo &f1, CFileInfo &f2) {
     if (m_bAscending) {
       if (f1.IsDir() == f2.IsDir())
-        return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+        return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 
       if (f1.IsDir())
         return true;
@@ -42,7 +43,7 @@ struct SortByName {
       return false;
     } else {
       if (f1.IsDir() == f2.IsDir())
-        return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) >= 0;
+        return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) > 0;
 
       if (f2.IsDir())
         return true;
@@ -56,7 +57,7 @@ struct SortByName {
 
 bool sort_by_size_a(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.IsNA() && f2.IsNA())
-    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 
   if (f1.IsNA())
     return true;
@@ -70,12 +71,12 @@ bool sort_by_size_a(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.GetSize() > f2.GetSize())
     return false;
 
-  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 }
 
 bool sort_by_size_d(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.IsNA() && f2.IsNA())
-    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 
   if (f1.IsNA())
     return false;
@@ -89,12 +90,12 @@ bool sort_by_size_d(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.GetSize() > f2.GetSize())
     return true;
 
-  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 }
 
 bool sort_by_size_on_disk_a(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.IsNA() && f2.IsNA())
-    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 
   if (f1.IsNA())
     return true;
@@ -108,12 +109,12 @@ bool sort_by_size_on_disk_a(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.GetSizeOnDisk() > f2.GetSizeOnDisk())
     return false;
 
-  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 }
 
 bool sort_by_size_on_disk_d(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.IsNA() && f2.IsNA())
-    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+    return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 
   if (f1.IsNA())
     return false;
@@ -127,7 +128,7 @@ bool sort_by_size_on_disk_d(const CFileInfo &f1, const CFileInfo &f2) {
   if (f1.GetSizeOnDisk() > f2.GetSizeOnDisk())
     return true;
 
-  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <= 0;
+  return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) < 0;
 }
 
 struct SortByType {
@@ -139,10 +140,10 @@ struct SortByType {
         int ret = _tcsicmp(f1.m_Type, f2.m_Type);
 
         if (ret == 0)
-          return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <=
+          return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) <
                  0;
 
-        return ret <= 0;
+        return ret < 0;
       }
 
       if (f1.IsDir())
@@ -154,10 +155,10 @@ struct SortByType {
         int ret = _tcsicmp(f1.m_Type, f2.m_Type);
 
         if (ret == 0)
-          return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) >=
+          return _tcsicmp(f1.m_FileInfo.cFileName, f2.m_FileInfo.cFileName) >
                  0;
 
-        return ret >= 0;
+        return ret > 0;
       }
 
       if (f2.IsDir())
@@ -273,25 +274,110 @@ void CFileViewer::GetFolder(fast_array<CFileInfo> &array, const TCHAR *path) {
   FindClose(hFind);
 }
 
+static CString BuildEffectivePattern(const CString &rawFilter) {
+  CString pattern = rawFilter;
+  pattern.TrimLeft();
+  pattern.TrimRight();
+  if (pattern.IsEmpty())
+    return EMPTYSTR;
+
+  CString effective;
+  int start = 0;
+  int len = pattern.GetLength();
+  while (start < len) {
+    int semi = pattern.Find(_T(';'), start);
+    if (semi == -1)
+      semi = len;
+
+    CString token = pattern.Mid(start, semi - start);
+    token.TrimLeft();
+    token.TrimRight();
+    if (!token.IsEmpty()) {
+      if (!effective.IsEmpty())
+        effective += _T(';');
+
+      if (token.FindOneOf(_T("*?")) != -1) {
+        effective += token;
+      } else {
+        effective += _T('*');
+        effective += token;
+        effective += _T('*');
+      }
+    }
+    start = semi + 1;
+  }
+
+  return effective;
+}
+
+void CFileViewer::ApplyFilter() {
+  CString effectivePattern = BuildEffectivePattern(m_Filter);
+
+  m_Array.clear();
+  for (int i = 0; i < static_cast<int>(m_AllFiles.size()); i++) {
+    if (effectivePattern.IsEmpty() ||
+        PathMatchSpec(m_AllFiles[i].m_FileInfo.cFileName, effectivePattern)) {
+      m_Array.last() = m_AllFiles[i];
+      m_Array.add();
+    }
+  }
+  Sort();
+}
+
+void CFileViewer::SetFilter(const TCHAR *filter) {
+  CString newFilter = filter ? filter : EMPTYSTR;
+  if (!m_Root.IsEmpty()) {
+    CString key = m_Root;
+    key.MakeLower();
+    if (newFilter.IsEmpty())
+      m_FolderFilters.erase(key);
+    else
+      m_FolderFilters[key] = newFilter;
+  }
+
+  if (m_Filter == newFilter)
+    return;
+
+  m_Filter = newFilter;
+  ApplyFilter();
+
+  if (m_pGridCtrl) {
+    m_pGridCtrl->SetRedraw(FALSE);
+    m_pGridCtrl->SetScrollPos32(SB_VERT, 0, FALSE);
+    m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size()) + 1);
+    m_pGridCtrl->ClearSelection();
+    m_pGridCtrl->SetRedraw(TRUE);
+    m_pGridCtrl->ResetScrollBars();
+    if (ExpandLastColumn())
+      m_pGridCtrl->ExpandLastColumn();
+    m_pGridCtrl->Invalidate();
+  }
+}
+
 void CFileViewer::Fill(const TCHAR *root) {
   m_pGridCtrl->SetRedraw(FALSE);
-  CString tmpRoot = root;
+  CString tmpRoot = root ? root : m_Root;
   SureBackSlash(tmpRoot);
-  //if (root && (m_Root != tmpRoot) && (!m_Root.IsEmpty()))
-  if (root )
+  if (root && !m_Root.IsEmpty())
     SaveState(m_Root);
 
-  if (root )
-  //if (m_Root != tmpRoot)
+  if (root)
     gFolderStateMan.LoadState(tmpRoot, m_State);
 
   m_Root = tmpRoot;
   SureBackSlash(m_Root);
-  GetFolder(m_Array, m_Root);
-  Sort();
+
+  CString key = m_Root;
+  key.MakeLower();
+  auto it = m_FolderFilters.find(key);
+  m_Filter = (it != m_FolderFilters.end()) ? it->second : EMPTYSTR;
+
+  GetFolder(m_AllFiles, m_Root);
+  ApplyFilter();
   m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size()) + 1);
-  SetupGrid();
   m_pGridCtrl->SetRedraw(TRUE);
+  m_pGridCtrl->ResetScrollBars();
+  SetupGrid();
   m_pGridCtrl->ResetScrollBars();
 }
 
@@ -429,13 +515,28 @@ bool CFileViewer::Sync(const TCHAR *folder, const TCHAR *name) {
     return false;
 
   bool bSet = false;
+  ULONGLONG size = 0, sizeondisk = 0;
+  bool bGotSize = false;
+
+  for (unsigned int i = 0; i < m_AllFiles.size(); i++) {
+    if (m_AllFiles[i].IsDir()) {
+      if (_tcsicmp(m_AllFiles[i].m_FileInfo.cFileName, name) == 0) {
+        if (GetDirSizeLight(m_Root, m_AllFiles[i].m_FileInfo.cFileName, size,
+                            sizeondisk,
+                            m_AllFiles[i].m_FileInfo.ftLastWriteTime)) {
+          m_AllFiles[i].SetSize(size, sizeondisk);
+          bGotSize = true;
+        }
+        break;
+      }
+    }
+  }
 
   for (unsigned int i = 0; i < m_Array.size(); i++)
     if (m_Array[i].IsDir()) {
       if (_tcsicmp(m_Array[i].m_FileInfo.cFileName, name) == 0) {
-        ULONGLONG size, sizeondisk;
-
-        if (GetDirSizeLight(m_Root, m_Array[i].m_FileInfo.cFileName, size,
+        if (bGotSize ||
+            GetDirSizeLight(m_Root, m_Array[i].m_FileInfo.cFileName, size,
                             sizeondisk,
                             m_Array[i].m_FileInfo.ftLastWriteTime)) {
           m_Array[i].SetSize(size, sizeondisk);
@@ -485,6 +586,19 @@ inline bool CFileViewer::GetObjectSize(int iRow, ULONGLONG &size,
 }
 
 void CFileViewer::Rename(CString &oldName, CString &newName) {
+  for (unsigned int i = 0; i < m_AllFiles.size(); i++) {
+    if (oldName == m_AllFiles[i].m_FileInfo.cFileName) {
+      _tcsncpy(m_AllFiles[i].m_FileInfo.cFileName, newName, MAX_PATH);
+      if (m_AllFiles[i].IsDir()) {
+        ULONGLONG size, sizeondisk;
+        if (GetDirSize(m_Root, m_AllFiles[i].m_FileInfo.cFileName, size,
+                       sizeondisk, m_AllFiles[i].m_FileInfo.ftLastWriteTime))
+          m_AllFiles[i].SetSize(size, sizeondisk);
+      }
+      break;
+    }
+  }
+
   for (unsigned int i = 0; i < m_Array.size(); i++) {
     if (oldName == m_Array[i].m_FileInfo.cFileName) {
       _tcsncpy(m_Array[i].m_FileInfo.cFileName, newName, MAX_PATH);

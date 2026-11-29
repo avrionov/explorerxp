@@ -64,33 +64,98 @@ void CDriveViewer::getDrives(CDriveArray& drives_array) {
 
 
 void CDriveViewer::Fill (const TCHAR *root)  {
-	
+
+	// Save selected drive paths and focused cell BEFORE GetDrives() overwrites m_Array.
+	std::vector<CString> selectedPaths;
+	CString focusPath;
+	int focusCol = 0;
+
+	if (m_pGridCtrl) {
+		CGuard g(m_lock);
+		int arraySize = static_cast<int>(m_Array.size());
+
+		CCellID focusCell = m_pGridCtrl->GetFocusCell();
+		if (focusCell.row >= 1 && focusCell.row - 1 < arraySize) {
+			focusPath = m_Array[focusCell.row - 1].m_Path;
+			focusCol = max(0, focusCell.col);
+		}
+
+		for (POSITION pos = m_pGridCtrl->m_SelectedCellMap.GetStartPosition(); pos != NULL; ) {
+			DWORD key;
+			CCellID cell;
+			m_pGridCtrl->m_SelectedCellMap.GetNextAssoc(pos, key, (CCellID&)cell);
+			if (cell.col == 0 && cell.row >= 1 && cell.row - 1 < arraySize) {
+				selectedPaths.push_back(m_Array[cell.row - 1].m_Path);
+			}
+		}
+	}
+
 	gPool.StopThread(DRIVES_THREAD);
 	gPool.StartThreadAndWait(DRIVES_THREAD, this, &CDriveViewer::GetDrives);
-	
+
 	if (!m_pGridCtrl)
 		return;
 
 	m_pGridCtrl->SetRedraw(FALSE);
-	TRACE("Drive Viewer %d, %d, %d, %d, %d", m_State.m_Widths[0], m_State.m_Widths[1], m_State.m_Widths[2], m_State.m_Widths[3], m_State.m_Widths[4]);
 
 	if (!m_bGetState) {
-        loadState();
+		loadState();
 		m_bGetState = true;
 	}
 	else {
+		// Save column widths from the grid before the update, but only the
+		// widths — not the ExpandLastColumn-inflated value from GetState().
+		// We read directly from m_State widths (already snapshotted at column-
+		// resize time) so a timer-triggered refresh never drifts the widths.
 		CFolderState state;
 		GetState(state);
-		gFolderStateMan.SaveState(CONST_MYCOMPUTER, state);
-		m_State = state;
+		// Restore our known-good widths so SetupGrid won't drift them.
+		// Only update sort column / direction and visibility; keep widths as-is
+		// because GetState reads the post-ExpandLastColumn value from the grid.
+		m_State.m_bAscending  = state.m_bAscending;
+		m_State.m_nSortColumn = state.m_nSortColumn;
+		m_State.m_Visible     = state.m_Visible;
+		// Copy only widths that the user actually dragged (non-zero in state)
+		// and that were not inflated by ExpandLastColumn (last visible col).
+		// Find last visible column index.
+		int nLastVisible = -1;
+		for (int ci = HEADER_COLUMNS - 1; ci >= 0; ci--) {
+			if (m_State.m_Visible & (1 << ci)) { nLastVisible = ci; break; }
+		}
+		for (int ci = 0; ci < HEADER_COLUMNS; ci++) {
+			if (ci != nLastVisible && state.m_Widths[ci] > 1)
+				m_State.m_Widths[ci] = state.m_Widths[ci];
+		}
+		gFolderStateMan.SaveState(CONST_MYCOMPUTER, m_State);
 	}
-	
-	CGuard guard(m_lock);
-	Sort ();
-	m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size ()) +1);
-	SetupGrid ();	
 
-	TRACE("Drive Viewer %d, %d, %d, %d, %d", m_State.m_Widths[0], m_State.m_Widths[1], m_State.m_Widths[2], m_State.m_Widths[3], m_State.m_Widths[4]);
+	{
+		CGuard guard(m_lock);
+		Sort();
+		m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size()) + 1);
+		SetupGrid();
+
+		// Restore selection: find the row(s) matching the previously selected drive(s).
+		// Note: SetSelectedRangeFast requires nMaxCol < m_nCols, so use GetColumnCount() (m_Headers.size() - 1).
+		for (size_t s = 0; s < selectedPaths.size(); s++) {
+			for (int i = 0; i < static_cast<int>(m_Array.size()); i++) {
+				if (m_Array[i].m_Path.CompareNoCase(selectedPaths[s]) == 0) {
+					m_pGridCtrl->SetSelectedRangeFast(i + 1, 0, i + 1, GetColumnCount(), TRUE);
+					break;
+				}
+			}
+		}
+
+		// Restore focused cell if valid.
+		if (!focusPath.IsEmpty()) {
+			for (int i = 0; i < static_cast<int>(m_Array.size()); i++) {
+				if (m_Array[i].m_Path.CompareNoCase(focusPath) == 0) {
+					m_pGridCtrl->SetFocusCell(i + 1, focusCol);
+					break;
+				}
+			}
+		}
+	}
 
 	m_pGridCtrl->SetRedraw(TRUE);
 }
@@ -161,11 +226,11 @@ struct SortByName
 		:m_bAscending (bAscending)
 	{	}
 
-	bool operator () (CDriveInfo &d1, CDriveInfo &d2) {
-		if (m_bAscending)	 		{
-				return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
-		}	else {
-			return _tcsicmp (d1.m_Path, d2.m_Path) >= 0;						
+	bool operator () (const CDriveInfo &d1, const CDriveInfo &d2) const {
+		if (m_bAscending) {
+			return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
+		} else {
+			return _tcsicmp (d1.m_Path, d2.m_Path) > 0;						
 		}				
 	}
 
@@ -179,19 +244,19 @@ struct SortByType
 		:m_bAscending (bAscending)
 	{	}
 
-	bool operator () (CDriveInfo &d1, CDriveInfo &d2) {
-		if (m_bAscending) 		{
-				int result = _tcsicmp (d1.m_Type, d2.m_Type);
-				if (result == 0)
-					return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
-
-				return result <= 0;
-		}	else {
+	bool operator () (const CDriveInfo &d1, const CDriveInfo &d2) const {
+		if (m_bAscending) {
 			int result = _tcsicmp (d1.m_Type, d2.m_Type);
 			if (result == 0)
-				return _tcsicmp (d1.m_Path, d2.m_Path) >= 0;						
+				return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
 
-			return result >= 0;
+			return result < 0;
+		} else {
+			int result = _tcsicmp (d1.m_Type, d2.m_Type);
+			if (result == 0)
+				return _tcsicmp (d1.m_Path, d2.m_Path) > 0;						
+
+			return result > 0;
 		}				
 	}
 
@@ -199,7 +264,7 @@ struct SortByType
 };
 
 
-bool sort_by_free_size_a (const CDriveInfo d1, const CDriveInfo d2) {
+bool sort_by_free_size_a (const CDriveInfo &d1, const CDriveInfo &d2) {
 
 	if (d1.m_FreeSpace < d2.m_FreeSpace)
 		return true;
@@ -207,21 +272,21 @@ bool sort_by_free_size_a (const CDriveInfo d1, const CDriveInfo d2) {
 	if (d1.m_FreeSpace > d2.m_FreeSpace)
 		return false;
 
-	return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
+	return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
 }
 
-bool sort_by_free_size_d (const CDriveInfo d1, const CDriveInfo d2)
+bool sort_by_free_size_d (const CDriveInfo &d1, const CDriveInfo &d2)
 {		
-		if (d1.m_FreeSpace < d2.m_FreeSpace)
-			return false;
+	if (d1.m_FreeSpace < d2.m_FreeSpace)
+		return false;
 
-		if (d1.m_FreeSpace > d2.m_FreeSpace)
-			return true;
+	if (d1.m_FreeSpace > d2.m_FreeSpace)
+		return true;
 
-		return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
+	return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
 }
 
-bool sort_by_total_size_a (const CDriveInfo d1, const CDriveInfo d2) {
+bool sort_by_total_size_a (const CDriveInfo &d1, const CDriveInfo &d2) {
 
 	if (d1.m_TotalSize < d2.m_TotalSize)
 		return true;
@@ -229,18 +294,18 @@ bool sort_by_total_size_a (const CDriveInfo d1, const CDriveInfo d2) {
 	if (d1.m_TotalSize > d2.m_TotalSize)
 		return false;
 
-	return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
+	return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
 }
 
-bool sort_by_total_size_d (const CDriveInfo d1, const CDriveInfo d2) {		
+bool sort_by_total_size_d (const CDriveInfo &d1, const CDriveInfo &d2) {		
 
-		if (d1.m_TotalSize < d2.m_TotalSize)
-			return false;
+	if (d1.m_TotalSize < d2.m_TotalSize)
+		return false;
 
-		if (d1.m_TotalSize > d2.m_TotalSize)
-			return true;
+	if (d1.m_TotalSize > d2.m_TotalSize)
+		return true;
 
-		return _tcsicmp (d1.m_Path, d2.m_Path) <= 0;
+	return _tcsicmp (d1.m_Path, d2.m_Path) < 0;
 }
 
 void CDriveViewer::Sort () {
@@ -250,15 +315,16 @@ void CDriveViewer::Sort () {
 		case 0:	
 			std::sort (m_Array.begin (), m_Array.end (), SortByName(m_State.m_bAscending));
 			break;
-		 case 1:
-			 std::sort (m_Array.begin (), m_Array.end (), SortByType(m_State.m_bAscending));
-		 case 2:
+		case 1:
+			std::sort (m_Array.begin (), m_Array.end (), SortByType(m_State.m_bAscending));
+			break;
+		case 2:
 			if (m_State.m_bAscending)
 				std::stable_sort (m_Array.begin (), m_Array.end (), sort_by_total_size_a);
 			else
 				std::stable_sort (m_Array.begin (), m_Array.end (), sort_by_total_size_d);
 			break;		
-		 case 3:
+		case 3:
 			if (m_State.m_bAscending)
 				std::stable_sort (m_Array.begin (), m_Array.end (), sort_by_free_size_a);
 			else

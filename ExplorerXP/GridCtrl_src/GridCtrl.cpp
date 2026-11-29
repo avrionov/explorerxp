@@ -868,14 +868,11 @@ void CGridCtrl::OnTimer(UINT_PTR nIDEvent)
 // move about with keyboard
 void CGridCtrl::OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
 {
-    if (!IsValid(m_idCurrentCell))
-    {
-		m_idCurrentCell =CCellID (0, 0);
-        //CWnd::OnKeyDown(nChar, nRepCnt, nFlags);
-        //return;
-    }
-
     CCellID next = m_idCurrentCell;
+    if (!IsValid(next))
+    {
+        next = CCellID(0, m_nFixedCols);
+    }
     BOOL bChangeLine = FALSE;
 	BOOL bHorzScrollAction = FALSE;
 	BOOL bVertScrollAction = FALSE;
@@ -1153,7 +1150,7 @@ void CGridCtrl::OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
         return;
     }
 
-    if (next != m_idCurrentCell)
+    if (next != m_idCurrentCell && next.row >= m_nFixedRows && next.col >= m_nFixedCols)
     {
         // While moving with the Cursorkeys the current ROW/CELL will get selected
         // OR Selection will get expanded when SHIFT is pressed
@@ -4797,9 +4794,6 @@ BOOL CGridCtrl::SetColumnWidth(int nCol, int width)
 
     m_arColWidths[nCol] = width;
 
-	if (GetListMode ())
-		ExpandLastColumn ();
-
     ResetScrollBars();
 
     return TRUE;
@@ -5073,12 +5067,12 @@ void CGridCtrl::ExpandColumnsToFit(BOOL bExpandFixed /*=TRUE*/)
 
 void CGridCtrl::ExpandLastColumn()
 {
-    if (GetColumnCount() <= 0)
+    if (GetColumnCount() <= 0 || !::IsWindow(GetSafeHwnd()))
         return;
 
     // Search for last non-hidden column
     int nLastColumn = GetColumnCount()-1;
-    while (m_arColWidths[nLastColumn] <= 0)
+    while (nLastColumn > 0 && m_arColWidths[nLastColumn] <= 0)
         nLastColumn--;
 
     if (nLastColumn <= 0)
@@ -5088,6 +5082,8 @@ void CGridCtrl::ExpandLastColumn()
 
     CRect rect;
     GetClientRect(rect);
+    if (rect.Width() <= 0)
+        return;
 
     long virtualWidth = GetVirtualWidth();
     int nDifference = rect.Width() -(int) virtualWidth;
@@ -5100,14 +5096,26 @@ void CGridCtrl::ExpandLastColumn()
         m_arColWidths[ nLastColumn ] += nDifference;
         Refresh();
     }
-	else
+	else if (nDifference < 0)
 	{
-      if (static_cast<unsigned int>(abs(nDifference)) < m_arColWidths[nLastColumn])
+		const int nMinColWidth = 70;
+		int needToShrink = -nDifference;
+		bool bChanged = false;
+
+		for (int col = nLastColumn; col >= 0 && needToShrink > 0; col--)
 		{
-			m_arColWidths[ nLastColumn ] += nDifference;
-			Refresh();
+			int curWidth = static_cast<int>(m_arColWidths[col]);
+			if (curWidth > nMinColWidth)
+			{
+				int shrink = min(needToShrink, curWidth - nMinColWidth);
+				m_arColWidths[col] = curWidth - shrink;
+				needToShrink -= shrink;
+				bChanged = true;
+			}
 		}
 
+		if (bChanged)
+			Refresh();
 	}
 
     ResetScrollBars();
@@ -5989,12 +5997,16 @@ void CGridCtrl::OnLButtonDown(UINT nFlags, CPoint point)
     // cell just clicked. Otherwise, keep the previous selection-start-cell so the user
     // can add to their previous cell selections in an intuitive way. If no selection-
     // start-cell has been specified, then set it's value here and now.
-    if ((nFlags & MK_SHIFT) != MK_SHIFT)
-        m_SelectionStartCell = m_LeftClickDownCell;
-    else
+    if (m_LeftClickDownCell.row >= GetFixedRowCount() &&
+        m_LeftClickDownCell.col >= GetFixedColumnCount())
     {
-        if (!IsValid(m_SelectionStartCell))
-            m_SelectionStartCell = m_idCurrentCell;
+        if ((nFlags & MK_SHIFT) != MK_SHIFT)
+            m_SelectionStartCell = m_LeftClickDownCell;
+        else
+        {
+            if (!IsValid(m_SelectionStartCell) || m_SelectionStartCell.row < GetFixedRowCount())
+                m_SelectionStartCell = m_idCurrentCell;
+        }
     }
 
     EndEditing();
@@ -6383,6 +6395,8 @@ void CGridCtrl::OnLButtonUp(UINT nFlags, CPoint point)
             int nColumnWidth = max(point.x - start.x, m_bAllowColHide? 0 : 1);
 
             SetColumnWidth(m_LeftClickDownCell.col, nColumnWidth);
+            if (GetListMode())
+                ExpandLastColumn();
             ResetScrollBars();
             Invalidate();
         }

@@ -69,11 +69,15 @@ void CFolderStateManager::InitDefaults ()
 	m_Default.m_Widths[1] = 120;
 	m_Default.m_Widths[2] = 120;
 	m_Default.m_Widths[3] = 140;
-	m_Default.m_Widths[4] = 120;		
+	m_Default.m_Widths[4] = 120;
+	m_Default.m_Widths[5] = 70;
 }
 
 void CFolderStateManager::SaveState (const TCHAR *folder, CFolderState &state)
 {
+	if (!folder || !folder[0])
+		return;
+
 	CFolderState_it it= m_Map.find (folder);
 	if (it != m_Map.end ())	
 		m_Map.erase (it);

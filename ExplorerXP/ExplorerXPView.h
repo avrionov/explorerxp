@@ -135,6 +135,8 @@ public:
 	bool IsSpecialViewer();
 	CViewer* GetViewer() { return m_pViewer;}
 	void Select (CString &wildcards, bool bSelect);
+	void SetFilter (const TCHAR *filter);
+	const TCHAR *GetFilter ();
 	void SkipResize (BOOL bSkip) { m_bSkipSize = bSkip;};
 	CString GetRoot () { return m_Root;	}
 

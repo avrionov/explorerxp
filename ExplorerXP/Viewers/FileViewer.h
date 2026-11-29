@@ -18,6 +18,7 @@
 #include "Viewer.h"
 #include "FileInfo.h"
 #include "fast_array.h"
+#include <map>
 
 class CFileViewer : public CViewer  
 {
@@ -56,9 +57,16 @@ public:
 	void	FillHeader();
 	void	OnClose ();
 
+	void	SetFilter(const TCHAR *filter);
+	const TCHAR *GetFilter() const { return m_Filter; }
+	void	ApplyFilter();
+
 	protected:
+	fast_array <CFileInfo> m_AllFiles;
 	fast_array <CFileInfo> m_Array;
 	CString m_Root;
+	CString m_Filter;
+	std::map<CString, CString> m_FolderFilters;
 	bool m_bCheckForCutFiles;
 };
 

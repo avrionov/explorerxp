@@ -878,9 +878,11 @@ void CRecBinViewer::ContextMenu (CView* pView, CSelRowArray &ar, CPoint &pt)  {
 	IShellFolder* psfDesktop = NULL;
 	SHGetDesktopFolder (&psfDesktop);	
 	LPITEMIDLIST pidl = NULL;
-	SHGetSpecialFolderLocation (NULL, CSIDL_BITBUCKET, &pidl);
-	
-	psfDesktop->BindToObject(pidl, NULL, IID_IShellFolder, (LPVOID *)&psfRecycle);
+	if (SUCCEEDED(SHGetSpecialFolderLocation (NULL, CSIDL_BITBUCKET, &pidl)) && pidl)
+	{
+		psfDesktop->BindToObject(pidl, NULL, IID_IShellFolder, (LPVOID *)&psfRecycle);
+		CoTaskMemFree(pidl);
+	}
 
 	LPITEMIDLIST *pidlArray = (LPITEMIDLIST *) malloc (ar.size () * sizeof (LPITEMIDLIST));
 
@@ -906,9 +908,11 @@ void CRecBinViewer::Properties (CSelRowArray &ar) {
 	IShellFolder* psfDesktop = NULL;
 	SHGetDesktopFolder (&psfDesktop);	
 	LPITEMIDLIST pidl = NULL;
-	SHGetSpecialFolderLocation (NULL, CSIDL_BITBUCKET, &pidl);
-	
-	psfDesktop->BindToObject(pidl, NULL, IID_IShellFolder, (LPVOID *)&psfRecycle);
+	if (SUCCEEDED(SHGetSpecialFolderLocation (NULL, CSIDL_BITBUCKET, &pidl)) && pidl)
+	{
+		psfDesktop->BindToObject(pidl, NULL, IID_IShellFolder, (LPVOID *)&psfRecycle);
+		CoTaskMemFree(pidl);
+	}
 
 	LPITEMIDLIST *pidlArray = (LPITEMIDLIST *) malloc (ar.size () * sizeof (LPITEMIDLIST));
 

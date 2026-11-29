@@ -203,6 +203,7 @@
 #define IDC_LIMITCHAR                   1077
 #define IDC_BUTTON1                     1078
 #define IDC_SCROLLBAR1                  1080
+#define IDC_PATTERN_CLEAR               1081
 #define IDC_NEWHOTKEY                   1082
 #define IDC_CURHOTKEY                   1083
 #define IDC_COMMANDS                    1084

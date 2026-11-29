@@ -59,115 +59,64 @@ void CGridList::OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
 		return;
 	}
 
-	// fix grid search issues TODO
-	//m_LookStr = "";
-	if ( ((nChar >= 'A') && (nChar <= 'Z')) || (nChar >= '0' && nChar <= '9') )
+	if (((nChar >= 'A') && (nChar <= 'Z')) ||
+	    ((nChar >= '0') && (nChar <= '9')) ||
+	    ((nChar >= VK_NUMPAD0) && (nChar <= VK_NUMPAD9)))
 	{
-		CCellID next;
-		if (!IsValid(m_idCurrentCell))
-			next = CCellID (1, 0);
+		int nFixedRows = GetFixedRowCount();
+		int nRowCount = GetRowCount();
+		int nDataRows = nRowCount - nFixedRows;
+		if (nDataRows <= 0)
+			return;
+
+		TCHAR chTarget;
+		if (nChar >= VK_NUMPAD0 && nChar <= VK_NUMPAD9)
+			chTarget = static_cast<TCHAR>(_T('0') + (nChar - VK_NUMPAD0));
 		else
-			next = m_idCurrentCell;
+			chTarget = static_cast<TCHAR>(_totlower(static_cast<TCHAR>(nChar)));
 
-		BOOL bChangeLine = FALSE;
-		BOOL bHorzScrollAction = FALSE;
-		BOOL bVertScrollAction = FALSE;
+		int curRow = m_idCurrentCell.row;
+		if (curRow < nFixedRows || curRow >= nRowCount)
+		{
+			CCellRange selRange = GetSelectedCellRange();
+			if (IsValid(selRange) && selRange.GetMinRow() >= nFixedRows)
+				curRow = selRange.GetMinRow();
+		}
+
+		int startRow = nFixedRows;
+		if (curRow >= nFixedRows && curRow < nRowCount)
+		{
+			startRow = curRow + 1;
+			if (startRow >= nRowCount)
+				startRow = nFixedRows;
+		}
+
 		BOOL bFoundVisible = FALSE;
+		int foundRow = -1;
 
-		CGridCellBase	*cell = GetCell (next.row, 0);
-		CString text = cell->GetText (); // never return NULL
-		text.MakeLower();
+		for (int i = 0; i < nDataRows; i++)
+		{
+			int row = nFixedRows + ((startRow - nFixedRows + i) % nDataRows);
+			if (GetRowHeight(row) <= 0)
+				continue;
 
-		int iOrig = next.row;
-
-		CString tmpLook = m_LookStr;
-		//tmpLook += (char) nChar;
-		tmpLook == (char)nChar;
-		tmpLook.MakeLower();
-		if (text[0] == (char)nChar)
-		//if (text.Find (tmpLook) == 0)			
-        {
-            bFoundVisible = TRUE;
-			m_LookStr = tmpLook;
-            
-        } else {
-
-			next.row++;
-
-			if (next.row >= GetRowCount ())
-				next.row = 1;
-
-			// fix the infinite loop
-			if (iOrig < 1)
-				iOrig = 1;
-
-			while( next.row != iOrig)
+			CString cellText = GetItemText(row, 0);
+			if (!cellText.IsEmpty() && _totlower(static_cast<unsigned short>(cellText[0])) == chTarget)
 			{
-				CGridCellBase	*nextCell = GetCell (next.row, 0);
-				CString nextCellText = nextCell->GetText (); // never return NULL
-				nextCellText.MakeLower();
-				if (nextCellText[0] == (char)nChar)
-				//if (text.Find (tmpLook) == 0)			
-				{
-					bFoundVisible = TRUE;
-					m_LookStr = tmpLook;
-					break;
-				}
-				next.row++;
-				if (next.row >= GetRowCount ())
-					next.row = 1;
+				bFoundVisible = TRUE;
+				foundRow = row;
+				break;
 			}
 		}
-        	
 
-		if( !bFoundVisible)
+		if (bFoundVisible)
 		{
-			next.row = iOrig;
-			next.row++;
-
-			if (next.row >= GetRowCount ())
-				next.row = 1;
-
-			m_LookStr =  (char)nChar;
-			m_LookStr.MakeLower();
-			while( next.row != iOrig)
-			{
-				CGridCellBase	*nextCell = GetCell (next.row, 0);
-				CString nextCellText = nextCell->GetText (); // never return NULL
-				nextCellText.MakeLower();
-
-				if (nextCellText.Find (m_LookStr) == 0)
-				//if(text && (text[0] == nChar) || text[0] == tolower (nChar) )
-				{
-					bFoundVisible = TRUE;
-					//m_LookStr = tmpLook;
-					break;
-				}
-				next.row++;
-				if (next.row >= GetRowCount ())
-					next.row = 1;
-			}
-
-		}
-
-        if( !bFoundVisible)
-		{
-			m_LookStr = "";
-            next.row = iOrig;
-		}
-
-		if (next != m_idCurrentCell) {
-
-			// While moving with the Cursorkeys the current ROW/CELL will get selected
-			// OR Selection will get expanded when SHIFT is pressed
-			// Cut n paste from OnLButtonDown - Franco Bez
-			// Added check for NULL mouse mode - Chris Maunder.
+			CCellID next(foundRow, 0);
 			if (m_MouseMode == MOUSE_NOTHING)
 			{
 				m_PrevSelectedCellMap.RemoveAll();
-				m_MouseMode = m_bListMode? MOUSE_SELECT_ROW : MOUSE_SELECT_CELLS;
-				if (!IsSHIFTpressed() || nChar == VK_TAB)
-					m_SelectionStartCell = next;
+				m_MouseMode = m_bListMode ? MOUSE_SELECT_ROW : MOUSE_SELECT_CELLS;
+				m_SelectionStartCell = next;
 
 				// Notify parent that selection is changing - Arthur Westerman/Scot Brennecke 
 				SendMessageToParent(next.row, next.col, GVN_SELCHANGING);
@@ -178,66 +127,11 @@ void CGridList::OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
 			}
 
 			SetFocusCell(next);
-
-			if (!IsCellVisible(next))
-			{
-
-				switch (nChar)
-				{
-				case VK_RIGHT:  
-					SendMessage(WM_HSCROLL, SB_LINERIGHT, 0); 
-					bHorzScrollAction = TRUE;
-					break;
-                
-				case VK_LEFT:   
-					SendMessage(WM_HSCROLL, SB_LINELEFT, 0);  
-					bHorzScrollAction = TRUE;
-					break;
-                
-				case VK_DOWN:   
-					SendMessage(WM_VSCROLL, SB_LINEDOWN, 0);  
-					bVertScrollAction = TRUE;
-					break;
-                
-				case VK_UP:     
-					SendMessage(WM_VSCROLL, SB_LINEUP, 0);    
-					bVertScrollAction = TRUE;
-					break;                
-                
-				case VK_TAB:    
-					if (IsSHIFTpressed()) {
-						if (bChangeLine) {
-							SendMessage(WM_VSCROLL, SB_LINEUP, 0);
-							bVertScrollAction = TRUE;
-							SetScrollPos32(SB_HORZ, m_nHScrollMax);
-							break;
-						} else  {
-							SendMessage(WM_HSCROLL, SB_LINELEFT, 0);
-							bHorzScrollAction = TRUE;
-						}
-					} else {
-						if (bChangeLine) {
-							SendMessage(WM_VSCROLL, SB_LINEDOWN, 0);
-							bVertScrollAction = TRUE;
-							SetScrollPos32(SB_HORZ, 0);
-							break;
-						} else {
-							SendMessage(WM_HSCROLL, SB_LINERIGHT, 0);
-							bHorzScrollAction = TRUE;
-						}
-					}
-					break;
-				}
-				EnsureVisible(next); // Make sure cell is visible
-				Invalidate();
-			}
-			EnsureVisible(next); // Make sure cell is visible
-
-			if (bHorzScrollAction)
-				SendMessage(WM_HSCROLL, SB_ENDSCROLL, 0);
-			if (bVertScrollAction)
-				SendMessage(WM_VSCROLL, SB_ENDSCROLL, 0);
+			EnsureVisible(next);
+			Invalidate();
 		}
+
+		return;
 	}
 	
 	CGridCtrl::OnKeyDown (nChar, nRepCnt, nFlags);	

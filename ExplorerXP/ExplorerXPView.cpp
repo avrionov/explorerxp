@@ -323,32 +323,31 @@ void CExplorerXPView::Fill(const TCHAR *root, bool bHistory)
 
 	TRACE (_T("Fill - %s\n"), root);
 	
-	if (IsSpecialViewer ())
-		m_pViewer->SetGrid (NULL);
-	
+	if (m_Root == root)	
+	 	return;	
+
 	if (bHistory) {
 		CSelRowArray ar;
 		GetSelection (ar);
 		m_History.Push (m_Root, m_pGridCtrl->GetScrollPos (SB_VERT), ar);
 	}
-	
-    if (_tcsicmp (root, CONST_MYCOMPUTER) == 0)
+
+	CViewer *pNextViewer = &m_FileViewer;
+	if (_tcsicmp (root, CONST_MYCOMPUTER) == 0)
+		pNextViewer = &gDriveViewer;
+	else if (_tcsicmp (root, CONST_RECYCLEBIN) == 0)
+		pNextViewer = &gRecBinViewer;
+
+	if (m_pViewer != pNextViewer)
 	{
-		m_pViewer = &gDriveViewer;
-		gDriveViewer.SetGrid (m_pGridCtrl);
-	}	
-    else
-	    if (_tcsicmp (root, CONST_RECYCLEBIN) == 0)
-		{
-			m_pViewer = &gRecBinViewer;
-			gRecBinViewer.SetGrid (m_pGridCtrl);
-		}
-		    
-        else
-            m_pViewer = &m_FileViewer;
-	
-	if (m_Root == root)	
-	 	return;	
+		if (m_pViewer)
+			m_pViewer->OnClose ();
+		if (IsSpecialViewer ())
+			m_pViewer->SetGrid (NULL);
+	}
+
+	m_pViewer = pNextViewer;
+	m_pViewer->SetGrid (m_pGridCtrl);	
 
 	
 
@@ -686,27 +685,33 @@ LPARAM CExplorerXPView::OnSync(WPARAM wp, LPARAM lp)
 
 struct CompareRows 
 {
-	bool operator() (const CSelectRow &SR1, const CSelectRow &SR2)
+	bool operator() (const CSelectRow &SR1, const CSelectRow &SR2) const
 	{
-		return SR1.m_nRow <= SR2.m_nRow;
+		return SR1.m_nRow < SR2.m_nRow;
 	}
 };
 
 void CExplorerXPView::GetSelection (CSelRowArray &ar)
 {
 	ar.clear ();
+	ar.m_FocusCell.Empty ();
 
 	if (!m_pGridCtrl)
 		return;
 
+	int nRowCount = m_pGridCtrl->GetRowCount ();
 	for (POSITION pos = m_pGridCtrl->m_SelectedCellMap.GetStartPosition(); pos != NULL; )
     {
 		DWORD key;
         CCellID cell;
         m_pGridCtrl->m_SelectedCellMap.GetNextAssoc(pos, key, (CCellID&)cell);
-		if (cell.col == 0)  
+		if (cell.col == 0 && cell.row >= 1 && cell.row < nRowCount)  
 			ar.push_back (CSelectRow(m_pViewer->GetPath (cell.row - 1), m_pViewer->GetName (cell.row - 1), cell.row));
     }
+
+	CCellID focusCell = m_pGridCtrl->GetFocusCell ();
+	if (focusCell.row >= 1 && focusCell.row < nRowCount)
+		ar.m_FocusCell = m_pViewer->GetPath (focusCell.row - 1);
 
 	std::sort (ar.begin(), ar.end(), CompareRows());	
 }
@@ -714,18 +719,25 @@ void CExplorerXPView::GetSelection (CSelRowArray &ar)
 void CExplorerXPView::GetSelectionFast (CSelRowArray &ar)
 {
 	ar.clear ();
+	ar.m_FocusCell.Empty ();
 
 	if (!m_pGridCtrl)
 		return;
 
+	int nRowCount = m_pGridCtrl->GetRowCount ();
 	for (POSITION pos = m_pGridCtrl->m_SelectedCellMap.GetStartPosition(); pos != NULL; )
 	{
 		DWORD key;
 		CCellID cell;
 		m_pGridCtrl->m_SelectedCellMap.GetNextAssoc(pos, key, (CCellID&)cell);
-		if (cell.col == 0)  
+		if (cell.col == 0 && cell.row >= 1 && cell.row < nRowCount)  
 			ar.push_back (CSelectRow(cell.row, m_pViewer->GetName (cell.row - 1)));
 	}
+
+	CCellID focusCell = m_pGridCtrl->GetFocusCell ();
+	if (focusCell.row >= 1 && focusCell.row < nRowCount)
+		ar.m_FocusCell = m_pViewer->GetName (focusCell.row - 1);
+
 	ar.m_Path = m_pViewer->GetTitle();
 }
 
@@ -746,17 +758,37 @@ void CExplorerXPView::RestoreSelection (CSelRowArray &sel)
 
 	TRACE ("SEL %d GRID %d\n", sel.size (),  m_pGridCtrl->GetRowCount ()-1);
 	
+	int focusRow = -1;
+	int itemCount = m_pGridCtrl->GetRowCount () - 1;
 	for (unsigned int i = 0; i < sel.size (); i++)
 	{
-		for (int j = 0; j < m_pGridCtrl->GetRowCount ()-1; j++)
+		for (int j = 0; j < itemCount; j++)
 		{
            if (sel[i].m_Path == m_pViewer->GetPath (j))
 			{	
 				m_pGridCtrl->SetSelectedRangeFast (j+1, 0, j+1,m_pViewer->GetColumnCount (), TRUE);				
+				if (focusRow == -1)
+					focusRow = j + 1;
 				break;
 			}
 		}
 	}
+
+	if (!sel.m_FocusCell.IsEmpty ())
+	{
+		for (int j = 0; j < itemCount; j++)
+		{
+			if (sel.m_FocusCell == m_pViewer->GetPath (j))
+			{
+				focusRow = j + 1;
+				break;
+			}
+		}
+	}
+
+	if (focusRow != -1)
+		m_pGridCtrl->SetFocusCell (focusRow, 0);
+
 	m_pGridCtrl->SetRedraw(TRUE);
 }
 
@@ -768,17 +800,37 @@ void CExplorerXPView::RestoreSelectionFast (CSelRowArray &sel)
 	m_pGridCtrl->SetRedraw(FALSE);
 	m_pGridCtrl->ClearSelection ();
 
+	int focusRow = -1;
+	int itemCount = m_pGridCtrl->GetRowCount () - 1;
 	for (unsigned int i = 0; i < sel.size (); i++)
 	{
-		for (int j = 0; j < m_pGridCtrl->GetRowCount ()-1; j++)
+		for (int j = 0; j < itemCount; j++)
 		{
 			if (sel[i].m_Name == m_pViewer->GetName (j))
 			{	
 				m_pGridCtrl->SetSelectedRangeFast (j+1, 0, j+1,m_pViewer->GetColumnCount (), TRUE);				
+				if (focusRow == -1)
+					focusRow = j + 1;
 				break;
 			}			
 		}
 	}
+
+	if (!sel.m_FocusCell.IsEmpty ())
+	{
+		for (int j = 0; j < itemCount; j++)
+		{
+			if (sel.m_FocusCell == m_pViewer->GetName (j))
+			{
+				focusRow = j + 1;
+				break;
+			}
+		}
+	}
+
+	if (focusRow != -1)
+		m_pGridCtrl->SetFocusCell (focusRow, 0);
+
 	m_pGridCtrl->SetRedraw(TRUE);
 }
 
@@ -2058,6 +2110,25 @@ void CExplorerXPView::OnUpdateSelectionWildcardselect(CCmdUI* pCmdUI)
 }
 
 
+
+void CExplorerXPView::SetFilter (const TCHAR *filter)
+{
+	if (IsSpecialViewer ())
+		return;
+
+	SaveSelection ();
+	m_FileViewer.SetFilter (filter);
+	RestoreSelection ();
+	Invalidate ();
+}
+
+const TCHAR *CExplorerXPView::GetFilter ()
+{
+	if (IsSpecialViewer ())
+		return EMPTYSTR;
+
+	return m_FileViewer.GetFilter ();
+}
 
 void CExplorerXPView::Select (CString &wildcards, bool bSelect)
 {

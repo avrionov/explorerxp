@@ -134,24 +134,75 @@ void CSizableReBar::LoadState( LPCTSTR lpszProfileName )
         m_lpszStateInfoEntry );
     if ( !strValue.IsEmpty() )
     {
-        REBARBANDINFO rbbi;
-        rbbi.cbSize = sizeof( rbbi );
-        rbbi.fMask  = RBBIM_STYLE | RBBIM_SIZE | RBBIM_ID;
-
         CReBarCtrl& rbCtrl = m_wndReBar.GetReBarCtrl();
-        for ( UINT nBand = 0; nBand < rbCtrl.GetBandCount(); nBand++ )
+        UINT nBandCount = rbCtrl.GetBandCount();
+        if ( nBandCount == 0 )
+        {
+            return;
+        }
+
+        struct SavedBandState
+        {
+            UINT nID;
+            UINT cx;
+            UINT nStyle;
+        };
+
+        CArray<SavedBandState, SavedBandState&> aSavedBands;
+        for ( int nLine = 0; ; nLine++ )
         {
             CString strBandState;
-            VERIFY( AfxExtractSubString( strBandState, strValue, nBand, _T('\n') ) );
+            if ( !AfxExtractSubString( strBandState, strValue, nLine, _T('\n') ) )
+            {
+                break;
+            }
+            strBandState.TrimLeft();
+            strBandState.TrimRight();
+            if ( strBandState.IsEmpty() )
+            {
+                continue;
+            }
 
-            UINT nID, cx, nStyle;
-            int nResult = _stscanf( strBandState, m_lpszStateInfoFormat, &nID, &cx, &nStyle );
-            ASSERT( nResult == 3 );
+            SavedBandState state = { 0, 0, 0 };
+            int nResult = _stscanf( strBandState, m_lpszStateInfoFormat,
+                &state.nID, &state.cx, &state.nStyle );
+            if ( nResult != 3 )
+            {
+                return;
+            }
 
-            rbCtrl.MoveBand( rbCtrl.IDToIndex( nID ), nBand );
+            if ( rbCtrl.IDToIndex( state.nID ) == -1 )
+            {
+                // A saved band no longer exists; skip applying stale layout
+                return;
+            }
+
+            aSavedBands.Add( state );
+        }
+
+        // If a new band was added (or removed) since the state was saved,
+        // keep the default layout so all bands get valid positions and sizes.
+        if ( static_cast<UINT>( aSavedBands.GetSize() ) != nBandCount )
+        {
+            return;
+        }
+
+        REBARBANDINFO rbbi;
+        rbbi.cbSize = sizeof( rbbi );
+        rbbi.fMask  = RBBIM_STYLE | RBBIM_SIZE;
+
+        for ( UINT nBand = 0; nBand < nBandCount; nBand++ )
+        {
+            const SavedBandState& state = aSavedBands[ nBand ];
+            int nCurIndex = rbCtrl.IDToIndex( state.nID );
+            if ( nCurIndex != -1 && static_cast<UINT>( nCurIndex ) != nBand )
+            {
+                rbCtrl.MoveBand( nCurIndex, nBand );
+            }
+
             VERIFY( rbCtrl.GetBandInfo( nBand, &rbbi ) );
-            rbbi.cx     = cx;
-            rbbi.fStyle = ( rbbi.fStyle & ~( RBBS_HIDDEN | RBBS_BREAK ) ) | nStyle;
+            rbbi.cx     = state.cx;
+            rbbi.fStyle = ( rbbi.fStyle & ~( RBBS_HIDDEN | RBBS_BREAK ) ) | state.nStyle;
             VERIFY( rbCtrl.SetBandInfo( nBand, &rbbi ) );
         }
     }
