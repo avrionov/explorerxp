@@ -365,7 +365,7 @@ protected:
 				if(dwResult != ERROR_SUCCESS)
 					goto ret;
 
-				TArray::_ArrayElementType item;
+				typename TArray::_ArrayElementType item;
 				dwResult = item.InternalSaveLoad(hKeyItem, bSave, false);
 				Variable.Add(item);
 				::RegCloseKey(hKeyItem);
@@ -407,7 +407,7 @@ ret:
 		if(bSave)
 		{
 			DWORD i = 0;
-			for(TSTLArray::iterator it = Variable.begin(); it != Variable.end(); ++it)
+			for(typename TSTLArray::iterator it = Variable.begin(); it != Variable.end(); ++it)
 			{
 				CString sItemKey;
 				sItemKey.Format(_T("%i"), i);
@@ -437,7 +437,7 @@ ret:
 				if(dwResult != ERROR_SUCCESS)
 					goto ret;
 
-				TSTLArray::value_type item;
+				typename TSTLArray::value_type item;
 				dwResult = item.InternalSaveLoad(hKeyItem, bSave, false);
 				Variable.push_back(item);
 				::RegCloseKey(hKeyItem);

@@ -133,6 +133,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CPersistMDIFrame )
 	ON_COMMAND(ID_HELP_EXPLORERXPHOMEPAGE, OnHelpExplorerxphomepage)
 	ON_COMMAND(ID_XX_CLOSEOTHERTABS, OnXxCloseothertabs)
 	ON_COMMAND(ID_FAVS, OnFavs)
+	ON_COMMAND(ID_SEARCH, OnSearch)
 	ON_COMMAND(ID_VIEW_CUSTOMIZETOOLBAR, OnViewCustomizetoolbar)
 	ON_COMMAND(ID_VIEW_TOOLBAR, OnViewToolbar)
 	
@@ -142,6 +143,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CPersistMDIFrame )
 	ON_UPDATE_COMMAND_UI(ID_VIEW_TOOLBAR, OnUpdateViewToolbar)
 
 	ON_UPDATE_COMMAND_UI(ID_FAVS, OnUpdateFavs)
+	ON_UPDATE_COMMAND_UI(ID_SEARCH, OnUpdateSearch)
 	ON_UPDATE_COMMAND_UI(ID_VIEW_TABSONBOTTOM, OnUpdateViewTabsonbottom)
 	ON_UPDATE_COMMAND_UI(ID_VIEW_TABSONTOP, OnUpdateViewTabsontop)	
 
@@ -355,6 +357,30 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 	DockControlBar(&m_Favorities, AFX_IDW_DOCKBAR_LEFT, rect);
 	//DockControlBar(&m_ShellBar, AFX_IDW_DOCKBAR_LEFT, rect);
 
+	{
+		CClientDC dc(this);
+		int dpi = dc.GetDeviceCaps(LOGPIXELSX);
+		CSize szSearchDefault(::MulDiv(520, dpi, 96), ::MulDiv(360, dpi, 96));
+		if (!m_SearchBar.Create(_T("Search"), this, szSearchDefault, TRUE, 129))
+		{
+			TRACE0("Failed to create Search bar\n");
+			return -1;
+		}
+	}
+
+	m_SearchBar.SetSCBStyle(m_SearchBar.GetSCBStyle() | SCBS_SIZECHILD);
+	m_SearchBar.SetBarStyle(m_SearchBar.GetBarStyle() | CBRS_FLYBY | CBRS_SIZE_DYNAMIC);
+
+	if (!m_SearchPanel.Create(&m_SearchBar, 130))
+	{
+		TRACE0("Failed to create Search panel child\n");
+		return -1;
+	}
+
+	m_SearchBar.EnableDocking(CBRS_ALIGN_ANY);
+	DockControlBar(&m_SearchBar, AFX_IDW_DOCKBAR_RIGHT);
+	ShowControlBar(&m_SearchBar, FALSE, FALSE);
+
 //	VERIFY(m_MDIClient.SubclassMDIClient(this, &m_wndViewManager));
 
 	m_wndDocSelector.Create(NULL, NULL, WS_VISIBLE | WS_CHILD | WS_CLIPSIBLINGS | CBRS_TOP,
@@ -370,10 +396,16 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
     {
         m_FolderBar.LoadState(sProfile);
 		m_Favorities.LoadState (sProfile);
+		m_SearchBar.LoadState(sProfile);
         LoadBarState(sProfile);
 		m_wndToolBar.LoadState(sProfile);
 		m_wndReBar.LoadState(sProfile);
     }
+
+	if (m_SearchBar.GetStyle() & WS_VISIBLE)
+	{
+		m_SearchPanel.EnsureScanned();
+	}
 
 	m_bCallingSetClipboardViewer = TRUE;
     m_hNextClipboardViewer = SetClipboardViewer();
@@ -854,6 +886,7 @@ void CMainFrame::OnClose()
 	CString sProfile(_T("BarState"));
 	m_FolderBar.SaveState(sProfile);
 	m_Favorities.SaveState(sProfile);
+	m_SearchBar.SaveState(sProfile);
 	m_wndReBar.SaveState(sProfile);
 	m_wndToolBar.SaveState (sProfile);
     SaveBarState(sProfile);	
@@ -977,6 +1010,17 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
 
 //	if ((pMsg->message == WM_WININICHANGE) || (pMsg->message == WM_THEMECHANGED))
 //		return CPersistMDIFrame ::PreTranslateMessage(pMsg);
+
+	if (pMsg->message == WM_KEYDOWN && pMsg->wParam == 'F' &&
+		IsCTRLpressed() && IsSHIFTpressed())
+	{
+		if (!m_SearchBar.IsWindowVisible())
+		{
+			ShowControlBar(&m_SearchBar, TRUE, FALSE);
+		}
+		m_SearchPanel.FocusSearchEdit();
+		return TRUE;
+	}
 
 	int nCmdID = gShortcutManager.ProcessMessage(pMsg);
 
@@ -1258,6 +1302,21 @@ void CMainFrame::OnFavs()
 void CMainFrame::OnUpdateFavs(CCmdUI *pCmdUI)
 {
 	pCmdUI->SetCheck (m_Favorities.IsWindowVisible ());
+}
+
+void CMainFrame::OnSearch()
+{
+	BOOL bShow = !m_SearchBar.IsWindowVisible();
+	ShowControlBar(&m_SearchBar, bShow, FALSE);
+	if (bShow)
+	{
+		m_SearchPanel.FocusSearchEdit();
+	}
+}
+
+void CMainFrame::OnUpdateSearch(CCmdUI *pCmdUI)
+{
+	pCmdUI->SetCheck(m_SearchBar.IsWindowVisible());
 }
 
 

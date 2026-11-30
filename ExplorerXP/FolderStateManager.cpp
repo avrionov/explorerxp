@@ -19,6 +19,71 @@ CFolderStateManager gFolderStateMan;
 
 #define DEFAULT_FOLDER _T("**DEFAULT")
 
+namespace {
+
+CString NormalizeFolderKey(const TCHAR *folder) {
+  if (!folder || !folder[0])
+    return EMPTYSTR;
+
+  CString key(folder);
+  key.TrimLeft();
+  key.TrimRight();
+
+  if (key == DEFAULT_FOLDER || key == CONST_MYCOMPUTER ||
+      key == CONST_RECYCLEBIN) {
+    return key;
+  }
+
+  SureBackSlash(key);
+  key.MakeLower();
+  return key;
+}
+
+void WriteStateEntry(CSimpleFile &file, const CString &folder,
+                     const CFolderState &state) {
+  file.write_line("[Folder]\r\n \r\n");
+  file.write_line("Folder|*|");
+  char pszA[4096];
+
+  ::WideCharToMultiByte(CP_ACP, 0, folder, folder.GetLength() + 1, pszA, 4096,
+                        NULL, NULL);
+
+  file.write_line(pszA);
+  file.write_line("\r\n");
+
+  file.write_line("Visible|*|");
+  sprintf(pszA, "%lX", state.m_Visible);
+  file.write_line(pszA);
+  file.write_line("\r\n");
+
+  char *start = pszA;
+  pszA[0] = 0;
+
+  for (int i = 0; i < MAX_FOLDERCOLONMS; i++) {
+    int written = sprintf(start, "%04lu ", static_cast<unsigned long>(state.m_Widths[i]));
+    if (written > 0)
+      start += written;
+  }
+
+  file.write_line("Widths|*|");
+  file.write_line(pszA);
+  file.write_line("\r\n");
+
+  file.write_line("SortColumn|*|");
+  sprintf(pszA, "%lX", static_cast<unsigned long>(state.m_nSortColumn));
+  file.write_line(pszA);
+  file.write_line("\r\n");
+
+  file.write_line("Asceding|*|");
+  sprintf(pszA, "%lX", state.m_bAscending ? 1UL : 0UL);
+  file.write_line(pszA);
+  file.write_line("\r\n");
+
+  file.write_line("\r\n\r\n");
+}
+
+} // namespace
+
 
 CFolderState::CFolderState ()
 :m_bAscending (true),
@@ -75,29 +140,33 @@ void CFolderStateManager::InitDefaults ()
 
 void CFolderStateManager::SaveState (const TCHAR *folder, CFolderState &state)
 {
-	if (!folder || !folder[0])
+	CString key = NormalizeFolderKey(folder);
+	if (key.IsEmpty())
 		return;
 
-	CFolderState_it it= m_Map.find (folder);
+	CFolderState_it it = m_Map.find (key);
 	if (it != m_Map.end ())	
 		m_Map.erase (it);
 	
 	if (state != m_Default)
-		m_Map.insert (CFolderState_value (folder, state));			 
+		m_Map.insert (CFolderState_value (key, state));			 
 }
 
 
 bool CFolderStateManager::IsIn (const TCHAR *folder)
 {
-	CFolderState_it it= m_Map.find (folder);
-	if (it != m_Map.end ())	
-		return true;
-	return false;
+	CString key = NormalizeFolderKey(folder);
+	if (key.IsEmpty())
+		return false;
+
+	CFolderState_it it = m_Map.find (key);
+	return it != m_Map.end ();
 }
 
 void CFolderStateManager::LoadState (const TCHAR *folder, CFolderState &state)
 {
-	CFolderState_it it= m_Map.find (folder);
+	CString key = NormalizeFolderKey(folder);
+	CFolderState_it it = m_Map.find (key);
 	if (it != m_Map.end ())	
 		state.LimitedEq(it->second);
 	else
@@ -107,64 +176,20 @@ void CFolderStateManager::LoadState (const TCHAR *folder, CFolderState &state)
 void CFolderStateManager::Save ()
 {
 	TRFUN (_T("CFolderStateManager:Save"));
-/*	PropContainer folder_props;
-	CFolderState_it it = m_Map.begin ();	
-	int count = 1;
-	while (it != m_Map.end ())
-	{			
-		AddSection (folder_props, count++, (LPCTSTR)it->first, it->second);
-		it++;
-	}
-	AddSection (folder_props, count++, DEFAULT_FOLDER, m_Default);
-	folder_props.setDelim (DELIM);
-	folder_props.save (GetStateFileName());*/
 
 	CSimpleFile file(GetStateFileName(), "wb");
-	CFolderState_it it = m_Map.begin ();	
+	if (!file.isValid())
+		return;
 
+	CFolderState_it it = m_Map.begin ();	
 	while (it != m_Map.end ())
 	{			
-		//AddSection (folder_props, count++, (LPCTSTR)it->first, it->second);
-		file.write_line("[Folder]\r\n \r\n");
-		file.write_line("Folder|*|");
-		char pszA[4096];
-
-		::WideCharToMultiByte( CP_ACP, 0, it->first, it->first.GetLength()+1, pszA, 4096, NULL, NULL );
-		
-		file.write_line(pszA);
-		file.write_line("\r\n");
-
-		file.write_line("Visible|*|");
-		sprintf (pszA, "%lX", it->second.m_Visible);
-		file.write_line(pszA);
-		file.write_line("\r\n");
-
-		char *start = pszA;
-		pszA[0] = 0;
-
-		for (int i = 0; i < MAX_FOLDERCOLONMS; i++)
-		{
-			sprintf (start, "%04d ", it->second.m_Widths[i]);
-			start += 5;			
-		}
-
-		file.write_line("Widths|*|");
-		file.write_line(pszA);
-		file.write_line("\r\n");
-
-		file.write_line("SortColumn|*|");
-		sprintf(pszA, "%lX", it->second.m_nSortColumn);
-		file.write_line(pszA);
-		file.write_line("\r\n");
-
-		file.write_line("Asceding|*|");
-		sprintf(pszA, "%lX", it->second.m_bAscending);
-		file.write_line(pszA);
-		file.write_line("\r\n");
-
-		file.write_line("\r\n\r\n");
+		if (it->first != DEFAULT_FOLDER)
+			WriteStateEntry(file, it->first, it->second);
 		++it;
 	}
+
+	WriteStateEntry(file, CString(DEFAULT_FOLDER), m_Default);
 }
 
 void CFolderStateManager::AddSection (PropContainer &folder_props, int count, const TCHAR *name, CFolderState &state) 
@@ -201,6 +226,9 @@ void CFolderStateManager::Load ()
 	CSimpleFile file (GetStateFileName(), "rb");
 
 	m_Map.clear(); // CDriveViewer already adds values in the constructor
+
+	if (!file.isValid())
+		return;
 
 	file.read_all();
 
@@ -241,18 +269,16 @@ void CFolderStateManager::Load ()
 			if (line && len > 9 )
 				if (line[0] == 'W')
 				{					
-					char *start = line + 9;
-					if ( (len - 9) >= (MAX_FOLDERCOLONMS * 5))
-						for (unsigned int i = 0; i < MAX_FOLDERCOLONMS; i++) 
-						{
-							int width = (start[0] -'0') * 1000 +
-										(start[1] -'0') * 100 +
-										(start[2] -'0') * 10 +
-										(start[3] -'0') * 1;
-
-							state.m_Widths[i] = width;
-							start += 5;
-						}
+					char *p = line + 9;
+					for (unsigned int i = 0; i < MAX_FOLDERCOLONMS && *p; i++) 
+					{
+						char *endPtr = NULL;
+						long width = strtol(p, &endPtr, 10);
+						if (endPtr == p)
+							break;
+						state.m_Widths[i] = (width > 0) ? static_cast<DWORD>(width) : 0;
+						p = endPtr;
+					}
 				}
 
 			line = file.read_line(len);
@@ -275,7 +301,10 @@ void CFolderStateManager::Load ()
 				}
 
 			if (!folder.IsEmpty ())
-				m_Map.insert (CFolderState_value (folder, state));	
+			{
+				CString key = NormalizeFolderKey(folder);
+				m_Map[key] = state;
+			}
 		}
 
 next_line:		
@@ -286,6 +315,7 @@ next_line:
 	if (it != m_Map.end ())	
 	{
 		m_Default.LimitedEq(it->second);
+		m_Map.erase(it);
 		bool allzero =  true;
 		for (unsigned int i = 0; i < MAX_FOLDERCOLONMS; i++) 
 			if (m_Default.m_Widths[i] != 0)

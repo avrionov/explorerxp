@@ -154,6 +154,7 @@ BEGIN
         MENUITEM "&Status Bar",                 ID_VIEW_STATUS_BAR
         MENUITEM "Folders",                     ID_FOLDERTREE
         MENUITEM "Groups",                      ID_FAVS
+        MENUITEM "Search\tCtrl+Shift+F",        ID_SEARCH
         MENUITEM "Address Bar",                 ID_VIEW_ADDRESSBAR
         MENUITEM SEPARATOR
         MENUITEM "Tabs on Top",                 ID_VIEW_TABSONTOP
@@ -261,6 +262,7 @@ BEGIN
         MENUITEM "&Status Bar",                 ID_VIEW_STATUS_BAR
         MENUITEM "Folders",                     ID_FOLDERTREE
         MENUITEM "Groups",                      ID_FAVS
+        MENUITEM "Search\tCtrl+Shift+F",        ID_SEARCH
         MENUITEM "Address Bar",                 ID_VIEW_ADDRESSBAR
         MENUITEM SEPARATOR
         MENUITEM "Tabs on Top",                 ID_VIEW_TABSONTOP
@@ -1130,6 +1132,7 @@ BEGIN
     IDS_AUTOSIZETHIS        "Auto Size Column"
     IDS_AUTOSIZEALL         "Auto Size All Columns"
     ID_FAVS                 "Groups\nGroups"
+    ID_SEARCH               "Search\nSearch"
     IDS_SETTINGS            "Settings"
     IDS_CLOSETAB            "Close"
 END

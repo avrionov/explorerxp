@@ -189,8 +189,15 @@ int CSizingControlBar::OnCreate(LPCREATESTRUCT lpCreateStruct)
     ::SystemParametersInfo(SPI_GETDRAGFULLWINDOWS, 0,
         &m_bDragShowContent, 0);
 
-    // uncomment this line if you want raised borders
-//    m_dwSCBStyle |= SCBS_SHOWEDGES;
+    // Scale resize edge width for DPI so splitters are easy to grab
+    {
+        CClientDC dc(this);
+        int dpi = dc.GetDeviceCaps(LOGPIXELSX);
+        m_cxEdge = max(7, ::MulDiv(7, dpi, 96));
+    }
+
+    // Show visible sizing edges on docked panels
+    m_dwSCBStyle |= SCBS_SHOWEDGES;
 
     return 0;
 }
@@ -541,11 +548,61 @@ void CSizingControlBar::OnNcPaint()
 
     if (m_dwSCBStyle & SCBS_SHOWEDGES)
     {
+        COLORREF clrFace = ::GetSysColor(COLOR_BTNFACE);
+        COLORREF clrShadow = ::GetSysColor(COLOR_BTNSHADOW);
+        COLORREF clrHi = ::GetSysColor(COLOR_BTNHIGHLIGHT);
+
         CRect rcEdge; // paint the sizing edges
         for (int i = 0; i < 4; i++)
-            if (GetEdgeRect(rcBar, GetEdgeHTCode(i), rcEdge))
-                mdc.Draw3dRect(rcEdge, ::GetSysColor(COLOR_BTNHIGHLIGHT),
-                    ::GetSysColor(COLOR_BTNSHADOW));
+        {
+            UINT ht = GetEdgeHTCode(i);
+            if (GetEdgeRect(rcBar, ht, rcEdge))
+            {
+                mdc.FillSolidRect(rcEdge, clrFace);
+                bool bVertEdge = (ht == HTLEFT || ht == HTRIGHT);
+
+                if (bVertEdge)
+                {
+                    mdc.FillSolidRect(rcEdge.left, rcEdge.top, 1, rcEdge.Height(), clrShadow);
+                    mdc.FillSolidRect(rcEdge.right - 1, rcEdge.top, 1, rcEdge.Height(), clrShadow);
+
+                    // Draw centered vertical grip dots
+                    int cx = (rcEdge.left + rcEdge.right) / 2;
+                    int cy = (rcEdge.top + rcEdge.bottom) / 2;
+                    int dotSz = max(2, m_cxEdge / 4);
+                    int step = dotSz * 2 + 2;
+                    for (int d = -2; d <= 2; ++d)
+                    {
+                        int y = cy + d * step;
+                        if (y - dotSz >= rcEdge.top + 4 && y + dotSz <= rcEdge.bottom - 4)
+                        {
+                            mdc.FillSolidRect(cx - dotSz / 2 + 1, y - dotSz / 2 + 1, dotSz, dotSz, clrHi);
+                            mdc.FillSolidRect(cx - dotSz / 2, y - dotSz / 2, dotSz, dotSz, clrShadow);
+                        }
+                    }
+                }
+                else
+                {
+                    mdc.FillSolidRect(rcEdge.left, rcEdge.top, rcEdge.Width(), 1, clrShadow);
+                    mdc.FillSolidRect(rcEdge.left, rcEdge.bottom - 1, rcEdge.Width(), 1, clrShadow);
+
+                    // Draw centered horizontal grip dots
+                    int cx = (rcEdge.left + rcEdge.right) / 2;
+                    int cy = (rcEdge.top + rcEdge.bottom) / 2;
+                    int dotSz = max(2, m_cxEdge / 4);
+                    int step = dotSz * 2 + 2;
+                    for (int d = -2; d <= 2; ++d)
+                    {
+                        int x = cx + d * step;
+                        if (x - dotSz >= rcEdge.left + 4 && x + dotSz <= rcEdge.right - 4)
+                        {
+                            mdc.FillSolidRect(x - dotSz / 2 + 1, cy - dotSz / 2 + 1, dotSz, dotSz, clrHi);
+                            mdc.FillSolidRect(x - dotSz / 2, cy - dotSz / 2, dotSz, dotSz, clrShadow);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     NcPaintGripper(&mdc, rcClient);

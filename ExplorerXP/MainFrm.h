@@ -26,6 +26,7 @@
 #include "ResizableLib\ResizableDialog.h"
 #include "ShellTree.h"
 #include "PatternMatchBar.h"
+#include "Search\SearchPanel.h"
 
 
 //#include "OXFileWatcher.h"
@@ -82,6 +83,8 @@ public:  // control bar embedded members
 	baseCMyBar	m_FolderBar; // instant bar
 	baseCMyBar	m_Favorities; //
 	baseCMyBar  m_ShellBar;
+	baseCMyBar  m_SearchBar;
+	CSearchPanel m_SearchPanel;
 //	CShellTree  m_ShellTree;
 
 	
@@ -166,6 +169,8 @@ public:
 	afx_msg void OnUpdateViewToolbar(CCmdUI *pCmdUI);
 	afx_msg void OnFavs();
 	afx_msg void OnUpdateFavs(CCmdUI *pCmdUI);
+	afx_msg void OnSearch();
+	afx_msg void OnUpdateSearch(CCmdUI *pCmdUI);
 	afx_msg void OnInitMenuPopup(CMenu* pPopupMenu, UINT nIndex, BOOL bSysMenu);
 	afx_msg void OnGroupsAddanewgroup();
 	afx_msg void On32891();

@@ -24,7 +24,7 @@ public:
 	size_t size () ;
 	void read_all ();
 	char *read_line (int &len);
-	void write_line (char *line);
+	void write_line (const char *line);
 
 protected:
 	FILE*	m_File;

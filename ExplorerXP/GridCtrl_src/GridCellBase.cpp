@@ -43,6 +43,7 @@
 
 #include "stdafx.h"
 #include "GridCtrl.h"
+#include "TextUtil.h"
 #include "GridCellBase.h"
 
 #ifdef _DEBUG
@@ -483,7 +484,16 @@ BOOL CGridCellBase::Draw(CDC* pDC, int nRow, int nCol, CRect rect,  BOOL bEraseB
 
     // We want to see '&' characters so use DT_NOPREFIX
     GetTextRect(rect);
-    DrawText(pDC->m_hDC, GetText(), -1, rect, GetFormat() | DT_NOPREFIX);
+    if (nCol == 0 && nRow >= pGrid->GetFixedRowCount() &&
+        !pGrid->GetHighlightTerms().empty())
+    {
+        DrawHighlightedText(pDC, rect, GetText(), pGrid->GetHighlightTerms(),
+                            GetFormat(), (GetState() & GVIS_SELECTED) != 0);
+    }
+    else
+    {
+        DrawText(pDC->m_hDC, GetText(), -1, rect, GetFormat() | DT_NOPREFIX);
+    }
 
     pDC->RestoreDC(nSavedDC);
 

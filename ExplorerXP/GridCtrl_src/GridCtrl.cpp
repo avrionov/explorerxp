@@ -5098,24 +5098,16 @@ void CGridCtrl::ExpandLastColumn()
     }
 	else if (nDifference < 0)
 	{
-		const int nMinColWidth = 70;
-		int needToShrink = -nDifference;
-		bool bChanged = false;
-
-		for (int col = nLastColumn; col >= 0 && needToShrink > 0; col--)
+		// Only shrink the auto-expanded last column; never crush user-sized
+		// columns (Name, Size, Type, etc.) when the window is temporarily narrow.
+		const int nMinLastColWidth = 120;
+		int curWidth = static_cast<int>(m_arColWidths[nLastColumn]);
+		if (curWidth > nMinLastColWidth)
 		{
-			int curWidth = static_cast<int>(m_arColWidths[col]);
-			if (curWidth > nMinColWidth)
-			{
-				int shrink = min(needToShrink, curWidth - nMinColWidth);
-				m_arColWidths[col] = curWidth - shrink;
-				needToShrink -= shrink;
-				bChanged = true;
-			}
-		}
-
-		if (bChanged)
+			int shrink = min(-nDifference, curWidth - nMinLastColWidth);
+			m_arColWidths[nLastColumn] = curWidth - shrink;
 			Refresh();
+		}
 	}
 
     ResetScrollBars();
@@ -7185,7 +7177,7 @@ BOOL CGridCtrl::Save(LPCTSTR filename, TCHAR chSeparator/*=_T(',')*/)
             for (int j = 0; j < nNumColumns; j++)
             {
                 File.WriteString(GetItemText(i,j));
-                File.WriteString((j==(nNumColumns-1))? _T("\n"): strSeparator);
+                File.WriteString((j==(nNumColumns-1))? _T("\n"): (LPCTSTR)strSeparator);
             }
         }
 

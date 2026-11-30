@@ -339,7 +339,7 @@ CDocument* CExplorerXPApp::OpenDocumentFile(LPCTSTR lpszFileName)
     return pTemplate->OpenDocumentFile (lpszFileName);	
 }
 
-char *data = __DATE__;
+const char *data = __DATE__;
 
 BOOL CAboutDlg::OnInitDialog() 
 {

@@ -16,6 +16,7 @@
 #include "ClipboardFiles.h"
 #include "Options.h"
 #include "FileShellAttributes.h"
+#include "TextUtil.h"
 #include <shlwapi.h>
 
 #ifdef _DEBUG
@@ -241,6 +242,7 @@ void CFileViewer::GetFolder(fast_array<CFileInfo> &array, const TCHAR *path) {
     // calc full_name
     WIN32_FIND_DATA &FindFileData = array.last().m_FileInfo;
 
+    bool bDir = false;
     if (!ifNotJunctionPoint(FindFileData.dwFileAttributes))
       goto next_file;
 
@@ -249,8 +251,8 @@ void CFileViewer::GetFolder(fast_array<CFileInfo> &array, const TCHAR *path) {
           FILE_ATTRIBUTE_HIDDEN)
         goto next_file;
 
-    bool bDir = (FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ==
-                FILE_ATTRIBUTE_DIRECTORY;
+    bDir = (FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ==
+           FILE_ATTRIBUTE_DIRECTORY;
 
     if (!(bDir && IsDots(FindFileData.cFileName))) {
 
@@ -322,6 +324,12 @@ void CFileViewer::ApplyFilter() {
     }
   }
   Sort();
+
+  if (m_pGridCtrl) {
+    std::vector<std::wstring> terms;
+    ParseHighlightTerms(m_Filter, terms, true);
+    m_pGridCtrl->SetHighlightTerms(terms);
+  }
 }
 
 void CFileViewer::SetFilter(const TCHAR *filter) {
@@ -356,7 +364,7 @@ void CFileViewer::SetFilter(const TCHAR *filter) {
 
 void CFileViewer::Fill(const TCHAR *root) {
   m_pGridCtrl->SetRedraw(FALSE);
-  CString tmpRoot = root ? root : m_Root;
+  CString tmpRoot = root ? CString(root) : m_Root;
   SureBackSlash(tmpRoot);
   if (root && !m_Root.IsEmpty())
     SaveState(m_Root);
@@ -370,7 +378,7 @@ void CFileViewer::Fill(const TCHAR *root) {
   CString key = m_Root;
   key.MakeLower();
   auto it = m_FolderFilters.find(key);
-  m_Filter = (it != m_FolderFilters.end()) ? it->second : EMPTYSTR;
+  m_Filter = (it != m_FolderFilters.end()) ? it->second : CString(EMPTYSTR);
 
   GetFolder(m_AllFiles, m_Root);
   ApplyFilter();

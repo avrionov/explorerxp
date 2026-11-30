@@ -14,8 +14,19 @@
 #ifndef _TEXT_UTIL_H_
 #define _TEXT_UTIL_H_
 
+#include <string>
+#include <vector>
+
 void ConvertSpaces (int iCmd, CString &str, bool bExtentions);
 void ChangeCase (int iCmd , CString &str);
+
+void ParseHighlightTerms(const TCHAR *pattern,
+                         std::vector<std::wstring> &outTerms,
+                         bool splitWildcards = false);
+
+void DrawHighlightedText(CDC *pDC, const CRect &rect, LPCTSTR text,
+                         const std::vector<std::wstring> &terms,
+                         UINT nFormat, bool bSelected);
 
 #endif _TEXT_UTIL_H_
 

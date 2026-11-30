@@ -113,7 +113,7 @@ again:
 	return ret;
 }
 
-void CSimpleFile::write_line (char *line)
+void CSimpleFile::write_line (const char *line)
 {
 	if (!line)
 		return;

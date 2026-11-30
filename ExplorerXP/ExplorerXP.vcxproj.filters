@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source Files">
@@ -380,6 +380,12 @@
     <ClCompile Include="PatternMatchBar.cpp">
       <Filter>Source Files\Bars</Filter>
     </ClCompile>
+    <ClCompile Include="Search\FileCollector.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Search\SearchPanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="HoverButton.cpp">
       <Filter>Source Files\Bars</Filter>
     </ClCompile>
@@ -738,6 +744,12 @@
     </ClInclude>
     <ClInclude Include="PatternMatchBar.h">
       <Filter>Source Files\Bars</Filter>
+    </ClInclude>
+    <ClInclude Include="Search\FileCollector.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Search\SearchPanel.h">
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="HoverButton.h">
       <Filter>Source Files\Bars</Filter>

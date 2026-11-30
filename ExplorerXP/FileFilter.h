@@ -33,8 +33,8 @@ public:
 	void setExt (int pos, const TCHAR *ext);
 	size_t size ();
 	void removeDups ();
-	bool operator < (const CFilter &filter) { return m_Name <= filter.getName (); }
-	bool operator== (const CFilter &filter) { return m_Name.CompareNoCase (filter.getName ()) == 0;};
+	bool operator < (const CFilter &filter) const { return m_Name < filter.getName (); }
+	bool operator== (const CFilter &filter) const { return m_Name.CompareNoCase (filter.getName ()) == 0; }
 	CString & operator [] (int i ) { return m_Ext[i];}
 	protected:
 		CString m_Name;

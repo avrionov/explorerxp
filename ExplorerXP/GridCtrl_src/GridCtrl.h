@@ -42,6 +42,9 @@
 //#define GRIDCONTROL_NO_CLIPBOARD   // Do not use clipboard routines
 
 #define GRIDCONTROL_NO_CLIPBOARD
+#include <string>
+#include <vector>
+
 // Do not use clipboard routines
 #define GRIDCONTROL_NO_PRINTING
 // Do not use printing routines
@@ -560,6 +563,10 @@ public:
 public:
     virtual ~CGridCtrl();
 
+    void SetHighlightTerms(const std::vector<std::wstring>& terms) { m_HighlightTerms = terms; }
+    void ClearHighlightTerms() { m_HighlightTerms.clear(); }
+    const std::vector<std::wstring>& GetHighlightTerms() const { return m_HighlightTerms; }
+
 //protected:
     BOOL RegisterWindowClass();
     BOOL Initialise();
@@ -684,6 +691,7 @@ protected:
     int         m_nRows, m_nFixedRows, m_nCols, m_nFixedCols;
     CUIntArray  m_arRowHeights, m_arColWidths;
     int         m_nVScrollMax, m_nHScrollMax;
+    std::vector<std::wstring> m_HighlightTerms;
 
     // Fonts and images
     CRuntimeClass*   m_pRtcDefault; // determines kind of Grid Cell created by default

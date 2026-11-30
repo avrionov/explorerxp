@@ -29,8 +29,8 @@ extern CThreadPool gPool;
 // Construction/Destruction
 //////////////////////////////////////////////////////////////////////
 
-static TCHAR *Headers[] = {_T("Name"), _T("Type"), _T("Total Size"),
-                           _T("Free Size"), _T("  ")};
+static const TCHAR *Headers[] = {_T("Name"), _T("Type"), _T("Total Size"),
+                                 _T("Free Size"), _T("  ")};
 static int HEADER_COLUMNS = 5;
 
 CDriveViewer gDriveViewer;
