@@ -317,8 +317,11 @@ void CViewer::GetState (CFolderState &state)
 				
 	}
 
-	state.m_bAscending = m_pGridCtrl->GetSortAscending();
-	state.m_nSortColumn = m_pGridCtrl->GetSortColumn();
+	int gridSortCol = m_pGridCtrl->GetSortColumn();
+	if (gridSortCol >= 0) {
+		state.m_bAscending = m_pGridCtrl->GetSortAscending() != FALSE;
+		state.m_nSortColumn = gridSortCol;
+	}
 }
 
 void CViewer::SetState (CFolderState &state)

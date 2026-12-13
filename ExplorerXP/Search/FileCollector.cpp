@@ -1179,6 +1179,18 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         info.type = isDir ? FileType::Folder : FileType::NormalFile;
         info.lastWriteTime = ev.timestamp;
 
+        if (!isDir) {
+          WIN32_FILE_ATTRIBUTE_DATA fad = {};
+          std::wstring full = getFullPathUnlocked(info);
+          if (::GetFileAttributesExW(full.c_str(), GetFileExInfoStandard,
+                                     &fad)) {
+            info.fileSize =
+                (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) |
+                fad.nFileSizeLow;
+            info.lastWriteTime = fad.ftLastWriteTime;
+          }
+        }
+
         if (matchesActive(info)) {
           outAffectsQuery = true;
         }
@@ -1242,10 +1254,10 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
       continue;
     }
 
-    if ((ev.reason & USN_REASON_CLOSE) &&
-        (ev.reason &
-         (USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
-          USN_REASON_DATA_OVERWRITE | USN_REASON_BASIC_INFO_CHANGE))) {
+    if (ev.reason &
+        (USN_REASON_CLOSE | USN_REASON_DATA_EXTEND |
+         USN_REASON_DATA_TRUNCATION | USN_REASON_DATA_OVERWRITE |
+         USN_REASON_BASIC_INFO_CHANGE)) {
       auto it = _frnToIndex.find(key);
       if (it != _frnToIndex.end()) {
         MftFileInfo &info = _fileList[it->second];

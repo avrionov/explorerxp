@@ -1080,7 +1080,7 @@ UINT __cdecl CDirectoryChangeWatcher::MonitorDirectoryChanges(LPVOID lpvThis) {
       case CDirWatchInfo::RUNNING_STATE_NORMAL: {
         pdi->UnlockProperties();  // Unlock while processing notifications
 
-        if (!bSuccess || numBytes == 0) {
+        if (!bSuccess) {
           DWORD dwErr = ::GetLastError();
           if (dwErr != ERROR_OPERATION_ABORTED && dwErr != ERROR_SUCCESS) {
             if (pdi->GetChangeHandler())
@@ -1092,19 +1092,29 @@ UINT __cdecl CDirectoryChangeWatcher::MonitorDirectoryChanges(LPVOID lpvThis) {
           break;
         }
 
-        if (pdi->GetChangeHandler())
-          pdi->GetChangeHandler()->SetChangedDirectoryName(pdi->m_strDirName);
-
         DWORD dwReadBuffer_Offset = 0UL;
-        CFileNotifyInformation notify_info((LPBYTE)pdi->m_Buffer,
-                                           READ_DIR_CHANGE_BUFFER_SIZE);
+        if (numBytes == 0) {
+          // ReadDirectoryChangesW buffer overflow (ERROR_NOTIFY_ENUM_DIR):
+          // notify the watched root so views refresh, then re-issue the watch
+          // so monitoring does not silently stop.
+          if (pdi->GetChangeHandler()) {
+            pdi->GetChangeHandler()->SetChangedDirectoryName(pdi->m_strDirName);
+            pdi->GetChangeHandler()->On_FileModified(pdi->m_strDirName);
+          }
+        } else {
+          if (pdi->GetChangeHandler())
+            pdi->GetChangeHandler()->SetChangedDirectoryName(pdi->m_strDirName);
 
-        pThis->ProcessChangeNotifications(notify_info, pdi,
-                                          dwReadBuffer_Offset);
+          CFileNotifyInformation notify_info((LPBYTE)pdi->m_Buffer,
+                                             READ_DIR_CHANGE_BUFFER_SIZE);
 
-        // Ensure DWORD (4-byte) alignment for ReadDirectoryChangesW buffer
-        // offset
-        dwReadBuffer_Offset = (dwReadBuffer_Offset + 3) & ~3;
+          pThis->ProcessChangeNotifications(notify_info, pdi,
+                                            dwReadBuffer_Offset);
+
+          // Ensure DWORD (4-byte) alignment for ReadDirectoryChangesW buffer
+          // offset
+          dwReadBuffer_Offset = (dwReadBuffer_Offset + 3) & ~3;
+        }
 
         ZeroMemory(&pdi->m_Overlapped, sizeof(OVERLAPPED));
 

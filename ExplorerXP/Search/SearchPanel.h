@@ -82,6 +82,7 @@ class CSearchPanel : public CWnd {
   CButton m_RescanBtn;
   CListCtrl m_List;
   CStatic m_Status;
+  CToolTipCtrl m_ToolTip;
 
   CSearchDropTarget m_DropTarget;
   int m_nDropHiliteItem;
@@ -127,6 +128,7 @@ class CSearchPanel : public CWnd {
   afx_msg int OnCreate(LPCREATESTRUCT lpCreateStruct);
   afx_msg void OnDestroy();
   afx_msg void OnSize(UINT nType, int cx, int cy);
+  afx_msg HBRUSH OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor);
   afx_msg void OnEnChangeSearch();
   afx_msg void OnClearSearch();
   afx_msg void OnCategoryChanged();

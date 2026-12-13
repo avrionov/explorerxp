@@ -150,6 +150,7 @@ BEGIN_MESSAGE_MAP(CSearchPanel, CWnd)
   ON_WM_CREATE()
   ON_WM_DESTROY()
   ON_WM_SIZE()
+  ON_WM_CTLCOLOR()
   ON_WM_TIMER()
   ON_EN_CHANGE(IDC_SEARCH_EDIT, OnEnChangeSearch)
   ON_BN_CLICKED(IDC_SEARCH_CLEAR, OnClearSearch)
@@ -193,9 +194,11 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   m_SearchEdit.SendMessage(EM_SETCUEBANNER, FALSE,
                            reinterpret_cast<LPARAM>(L"Search all drives..."));
 
-  m_ClearBtn.Create(_T("X"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+  m_ClearBtn.Create(L"\u00D7",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_FLAT,
                     CRect(0, 0, 0, 0), this, IDC_SEARCH_CLEAR);
   m_ClearBtn.SetFont(&m_Font);
+  m_ClearBtn.EnableWindow(FALSE);
 
   m_CategoryCombo.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
                              WS_VSCROLL,
@@ -211,13 +214,13 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   m_CategoryCombo.AddString(_T("Pictures"));
   m_CategoryCombo.SetCurSel(0);
 
-  m_RescanBtn.Create(_T("Rescan"),
-                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+  m_RescanBtn.Create(L"\u21BB",
+                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_FLAT,
                      CRect(0, 0, 0, 0), this, IDC_SEARCH_RESCAN);
   m_RescanBtn.SetFont(&m_Font);
 
-  m_List.CreateEx(WS_EX_CLIENTEDGE,
-                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT |
+  m_List.CreateEx(0,
+                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT |
                       LVS_OWNERDATA | LVS_SHOWSELALWAYS,
                   CRect(0, 0, 0, 0), this, IDC_SEARCH_LIST);
   m_List.SetFont(&m_Font);
@@ -234,11 +237,18 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
     m_List.InsertColumn(3, _T("Modified"), LVCFMT_LEFT, ::MulDiv(135, dpi, 96));
   }
 
-  m_Status.Create(_T("Ready (click Rescan or open Search to index)"),
-                  WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS |
+  m_Status.Create(_T("Ready"),
+                  WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_ENDELLIPSIS |
                       SS_CENTERIMAGE,
                   CRect(0, 0, 0, 0), this, IDC_SEARCH_STATUS);
   m_Status.SetFont(&m_Font);
+
+  if (m_ToolTip.Create(this)) {
+    m_ToolTip.AddTool(&m_ClearBtn, _T("Clear search"));
+    m_ToolTip.AddTool(&m_RescanBtn, _T("Rescan NTFS drives"));
+    m_ToolTip.AddTool(&m_CategoryCombo, _T("Filter by file category"));
+    m_ToolTip.Activate(TRUE);
+  }
 
   m_DropTarget.Register(this, &m_List);
 
@@ -265,6 +275,16 @@ void CSearchPanel::OnSize(UINT nType, int cx, int cy) {
   LayoutControls(cx, cy);
 }
 
+HBRUSH CSearchPanel::OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor) {
+  HBRUSH hbr = CWnd::OnCtlColor(pDC, pWnd, nCtlColor);
+  if (pWnd && pWnd->GetSafeHwnd() == m_Status.GetSafeHwnd()) {
+    pDC->SetTextColor(::GetSysColor(COLOR_GRAYTEXT));
+    pDC->SetBkMode(TRANSPARENT);
+    return ::GetSysColorBrush(COLOR_BTNFACE);
+  }
+  return hbr;
+}
+
 void CSearchPanel::LayoutControls(int cx, int cy) {
   if (!::IsWindow(m_SearchEdit.GetSafeHwnd()))
     return;
@@ -273,56 +293,53 @@ void CSearchPanel::LayoutControls(int cx, int cy) {
   CFont* pOldFont = dc.SelectObject(&m_Font);
   TEXTMETRIC tm = {0};
   dc.GetTextMetrics(&tm);
-  CSize szRescan = dc.GetTextExtent(_T("Rescan"));
-  CSize szClear = dc.GetTextExtent(_T("X"));
   CSize szCombo = dc.GetTextExtent(_T("Compressed"));
   if (pOldFont)
     dc.SelectObject(pOldFont);
 
   const int dpi = dc.GetDeviceCaps(LOGPIXELSX);
-  const int margin = ::MulDiv(5, dpi, 96);
+  const int margin = ::MulDiv(6, dpi, 96);
   const int spacing = ::MulDiv(4, dpi, 96);
-  const int padX = ::MulDiv(12, dpi, 96);
-  const int padY = ::MulDiv(8, dpi, 96);
+  const int padX = ::MulDiv(10, dpi, 96);
+  const int padY = ::MulDiv(6, dpi, 96);
 
   const int textH = tm.tmHeight + tm.tmExternalLeading;
-  const int topH = textH + padY + ::GetSystemMetrics(SM_CYEDGE) * 2;
-  const int clearW = (std::max)(topH, static_cast<int>(szClear.cx) + padX);
+  const int rowH = textH + padY + ::GetSystemMetrics(SM_CYEDGE) * 2;
+  const int btnW = rowH;
   const int comboW = static_cast<int>(szCombo.cx) + padX * 2 +
                      ::GetSystemMetrics(SM_CXVSCROLL);
-  const int rescanW = static_cast<int>(szRescan.cx) + padX * 2;
-  const int statusH = textH + ::MulDiv(6, dpi, 96);
 
-  int editW = (std::max)(
-      40, cx - margin * 2 - clearW - comboW - rescanW - spacing * 3);
+  // Row 1: Full-width search box + compact flat clear button
+  int editW = (std::max)(40, cx - margin * 2 - btnW - spacing);
+  m_SearchEdit.MoveWindow(margin, margin, editW, rowH);
+  m_ClearBtn.MoveWindow(margin + editW + spacing, margin, btnW, rowH);
 
+  // Row 2: Category dropdown + compact Rescan icon button + muted right-aligned status
+  int row2Y = margin + rowH + spacing;
   int x = margin;
-  m_SearchEdit.MoveWindow(x, margin, editW, topH);
-  x += editW + spacing;
-  m_ClearBtn.MoveWindow(x, margin, clearW, topH);
-  x += clearW + spacing;
-  m_CategoryCombo.MoveWindow(x, margin, comboW, topH + textH * 10);
+  m_CategoryCombo.MoveWindow(x, row2Y, comboW, rowH + textH * 10);
   {
     CRect rcCombo;
     m_CategoryCombo.GetWindowRect(&rcCombo);
     int curItemH = static_cast<int>(
         m_CategoryCombo.SendMessage(CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0));
-    int diff = topH - rcCombo.Height();
+    int diff = rowH - rcCombo.Height();
     if (diff != 0 && curItemH + diff > 0) {
       m_CategoryCombo.SendMessage(CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
                                   static_cast<LPARAM>(curItemH + diff));
     }
   }
   x += comboW + spacing;
-  m_RescanBtn.MoveWindow(x, margin, rescanW, topH);
+  m_RescanBtn.MoveWindow(x, row2Y, btnW, rowH);
+  x += btnW + spacing * 2;
 
-  int listTop = margin + topH + margin;
-  int listH = (std::max)(0, cy - listTop - statusH - margin * 2);
+  int statusW = (std::max)(0, cx - margin - x);
+  m_Status.MoveWindow(x, row2Y, statusW, rowH);
+
+  // Results list extends cleanly all the way to the bottom edge
+  int listTop = row2Y + rowH + margin;
+  int listH = (std::max)(0, cy - listTop - margin);
   m_List.MoveWindow(margin, listTop, (std::max)(0, cx - margin * 2), listH);
-
-  int statusTop = listTop + listH + margin;
-  m_Status.MoveWindow(margin, statusTop, (std::max)(0, cx - margin * 2),
-                      statusH);
 }
 
 void CSearchPanel::FocusSearchEdit() {
@@ -480,6 +497,10 @@ LRESULT CSearchPanel::OnIndexUpdated(WPARAM /*wParam*/, LPARAM /*lParam*/) {
 }
 
 void CSearchPanel::OnEnChangeSearch() {
+  if (::IsWindow(m_ClearBtn.GetSafeHwnd()) &&
+      ::IsWindow(m_SearchEdit.GetSafeHwnd())) {
+    m_ClearBtn.EnableWindow(m_SearchEdit.GetWindowTextLength() > 0);
+  }
   SetTimer(TIMER_SEARCH_DEBOUNCE, 120, NULL);
 }
 
@@ -822,26 +843,8 @@ void CSearchPanel::BeginDragSelection() {
   CRect dragRect(pt, CSize(10, 10));
   dragRect.OffsetRect(-5, -5);
 
-  DROPEFFECT effect = dataSource.DoDragDrop(
+  dataSource.DoDragDrop(
       DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &dragRect);
-
-  if (effect == DROPEFFECT_MOVE) {
-    // Remove moved items from the current match list if they no longer exist
-    bool changed = false;
-    for (auto it = m_Matches.begin(); it != m_Matches.end();) {
-      CString full(m_pCollector->getFullPath(*it).c_str());
-      if (!IsExist(full)) {
-        it = m_Matches.erase(it);
-        changed = true;
-      } else {
-        ++it;
-      }
-    }
-    if (changed) {
-      m_List.SetItemCountEx(static_cast<int>(m_Matches.size()), LVSICF_NOSCROLL);
-      m_List.Invalidate();
-    }
-  }
 }
 
 CString CSearchPanel::GetDropTargetFolder(CPoint listPt, int& outHitItem) const {
@@ -969,22 +972,7 @@ void CSearchPanel::DeleteSelection() {
     return;
 
   FILEOP_FLAGS flags = IsSHIFTpressed() ? 0 : FOF_ALLOWUNDO;
-  if (FileOperation(this, ar, FO_DELETE, flags, NULL)) {
-    bool changed = false;
-    for (auto it = m_Matches.begin(); it != m_Matches.end();) {
-      CString full(m_pCollector->getFullPath(*it).c_str());
-      if (!IsExist(full)) {
-        it = m_Matches.erase(it);
-        changed = true;
-      } else {
-        ++it;
-      }
-    }
-    if (changed) {
-      m_List.SetItemCountEx(static_cast<int>(m_Matches.size()), LVSICF_NOSCROLL);
-      m_List.Invalidate();
-    }
-  }
+  FileOperation(this, ar, FO_DELETE, flags, NULL);
 }
 
 void CSearchPanel::TransferToActiveFolder(UINT wFunc) {
@@ -1139,6 +1127,10 @@ void CSearchPanel::ShowItemContextMenu(CPoint screenPt) {
 }
 
 BOOL CSearchPanel::PreTranslateMessage(MSG* pMsg) {
+  if (::IsWindow(m_ToolTip.GetSafeHwnd())) {
+    m_ToolTip.RelayEvent(pMsg);
+  }
+
   if (pMsg->message == WM_KEYDOWN) {
     HWND hFocus = ::GetFocus();
     if (hFocus == m_SearchEdit.GetSafeHwnd()) {

@@ -353,6 +353,8 @@ void CFileViewer::SetFilter(const TCHAR *filter) {
     m_pGridCtrl->SetRedraw(FALSE);
     m_pGridCtrl->SetScrollPos32(SB_VERT, 0, FALSE);
     m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size()) + 1);
+    m_pGridCtrl->SetSortColumn(m_State.m_nSortColumn);
+    m_pGridCtrl->SetSortAscending(m_State.m_bAscending);
     m_pGridCtrl->ClearSelection();
     m_pGridCtrl->SetRedraw(TRUE);
     m_pGridCtrl->ResetScrollBars();
@@ -594,8 +596,9 @@ inline bool CFileViewer::GetObjectSize(int iRow, ULONGLONG &size,
 }
 
 void CFileViewer::Rename(CString &oldName, CString &newName) {
+  bool bFoundInAll = false;
   for (unsigned int i = 0; i < m_AllFiles.size(); i++) {
-    if (oldName == m_AllFiles[i].m_FileInfo.cFileName) {
+    if (oldName.CompareNoCase(m_AllFiles[i].m_FileInfo.cFileName) == 0) {
       _tcsncpy(m_AllFiles[i].m_FileInfo.cFileName, newName, MAX_PATH);
       if (m_AllFiles[i].IsDir()) {
         ULONGLONG size, sizeondisk;
@@ -603,12 +606,33 @@ void CFileViewer::Rename(CString &oldName, CString &newName) {
                        sizeondisk, m_AllFiles[i].m_FileInfo.ftLastWriteTime))
           m_AllFiles[i].SetSize(size, sizeondisk);
       }
+      bFoundInAll = true;
       break;
     }
   }
 
+  if (!m_Filter.IsEmpty()) {
+    if (!bFoundInAll) {
+      // Newly created item might not have been scanned into m_AllFiles yet
+      GetFolder(m_AllFiles, m_Root);
+    }
+    ApplyFilter();
+    if (m_pGridCtrl) {
+      m_pGridCtrl->SetRedraw(FALSE);
+      m_pGridCtrl->SetRowCount(static_cast<int>(m_Array.size()) + 1);
+      m_pGridCtrl->SetSortColumn(m_State.m_nSortColumn);
+      m_pGridCtrl->SetSortAscending(m_State.m_bAscending);
+      m_pGridCtrl->SetRedraw(TRUE);
+      m_pGridCtrl->ResetScrollBars();
+      if (ExpandLastColumn())
+        m_pGridCtrl->ExpandLastColumn();
+      m_pGridCtrl->Invalidate();
+    }
+    return;
+  }
+
   for (unsigned int i = 0; i < m_Array.size(); i++) {
-    if (oldName == m_Array[i].m_FileInfo.cFileName) {
+    if (oldName.CompareNoCase(m_Array[i].m_FileInfo.cFileName) == 0) {
       _tcsncpy(m_Array[i].m_FileInfo.cFileName, newName, MAX_PATH);
       if (m_Array[i].IsDir()) {
         ULONGLONG size, sizeondisk;

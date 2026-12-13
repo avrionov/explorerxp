@@ -33,7 +33,13 @@ LRESULT CPatternMatchBar::OnInitDialog(WPARAM wParam, LPARAM lParam) {
     ModifyStyle(0, WS_CLIPCHILDREN);
 
     if (m_PatternEdit.GetSafeHwnd()) {
-        m_PatternEdit.SendMessage(EM_SETCUEBANNER, FALSE, (LPARAM)L"Filter...");
+        m_PatternEdit.SendMessage(EM_SETCUEBANNER, FALSE, (LPARAM)L"Filter folder...");
+    }
+
+    if (m_ClearBtn.GetSafeHwnd()) {
+        m_ClearBtn.SetWindowText(L"\u00D7");
+        m_ClearBtn.ModifyStyle(0, BS_FLAT);
+        m_ClearBtn.EnableWindow(FALSE);
     }
 
     return TRUE;
@@ -61,6 +67,12 @@ END_MESSAGE_MAP()
 
 void CPatternMatchBar::OnUpdateCmdUI(CFrameWnd* /*pTarget*/, BOOL /*bDisableIfNoHandler*/) {
     UpdateDialogControls(this, FALSE);
+    if (::IsWindow(m_ClearBtn.GetSafeHwnd()) && ::IsWindow(m_PatternEdit.GetSafeHwnd())) {
+        BOOL hasText = (m_PatternEdit.GetWindowTextLength() > 0);
+        if (m_ClearBtn.IsWindowEnabled() != hasText) {
+            m_ClearBtn.EnableWindow(hasText);
+        }
+    }
 }
 
 void CPatternMatchBar::OnSize(UINT nType, int cx, int cy) {
