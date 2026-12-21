@@ -138,6 +138,13 @@ struct FolderNode {
   DWORDLONG parentFileId;
 };
 
+struct ExtRecordMeta {
+  ULONGLONG fileSize = 0;
+  FILETIME lastWriteTime = {};
+  bool hasSize = false;
+  bool hasTime = false;
+};
+
 struct VolumeJournalState {
   wchar_t driveLetter;
   DWORDLONG journalId;
@@ -208,7 +215,8 @@ class CFileCollector {
   void ProcessMftRun(HANDLE hVolume, ULONGLONG startLcn, ULONGLONG clusterCount,
                      DWORD bytesPerCluster, DWORD bytesPerRecord,
                      wchar_t driveLetter, ULONGLONG& currentRecordIndex,
-                     std::unordered_map<DWORDLONG, FolderNode>& folderMap);
+                     std::unordered_map<DWORDLONG, FolderNode>& folderMap,
+                     std::unordered_map<DWORDLONG, ExtRecordMeta>& extMetaMap);
 
   size_t count;
   int m_indexedDrives;

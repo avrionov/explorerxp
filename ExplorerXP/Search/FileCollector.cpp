@@ -155,7 +155,8 @@ void CFileCollector::ProcessMftRun(
     HANDLE hVolume, ULONGLONG startLcn, ULONGLONG clusterCount,
     DWORD bytesPerCluster, DWORD bytesPerRecord, wchar_t driveLetter,
     ULONGLONG &currentRecordIndex,
-    std::unordered_map<DWORDLONG, FolderNode> &folderMap) {
+    std::unordered_map<DWORDLONG, FolderNode> &folderMap,
+    std::unordered_map<DWORDLONG, ExtRecordMeta> &extMetaMap) {
   const DWORD recordsPerChunk = 64;
   const DWORD chunkSize = bytesPerRecord * recordsPerChunk;
   std::vector<BYTE> buffer(chunkSize);
@@ -198,9 +199,11 @@ void CFileCollector::ProcessMftRun(
         info.pathId = 0;
 
         bool hasFileName = false;
+        bool hasStdInfoTime = false;
         bool foundDataAttribute = false;
         bool hasAttributeList = false;
         ULONGLONG fnFileSize = 0;
+        ULONGLONG fnLastWriteTime = 0;
 
         DWORD dwAttrOffset = pHeader->AttributeOffset;
 
@@ -224,6 +227,7 @@ void CFileCollector::ProcessMftRun(
                   static_cast<DWORD>(pSi->LastModificationTime & 0xFFFFFFFF);
               info.lastWriteTime.dwHighDateTime =
                   static_cast<DWORD>(pSi->LastModificationTime >> 32);
+              hasStdInfoTime = true;
             }
           }
 
@@ -252,8 +256,12 @@ void CFileCollector::ProcessMftRun(
 
               hasFileName = true;
               fnFileSize = pFn->RealSize;
-            } else if (fnFileSize == 0) {
-              fnFileSize = pFn->RealSize;
+              fnLastWriteTime = pFn->LastModificationTime;
+            } else {
+              if (fnFileSize == 0)
+                fnFileSize = pFn->RealSize;
+              if (fnLastWriteTime == 0)
+                fnLastWriteTime = pFn->LastModificationTime;
             }
           } else if (pAttrHeader->AttributeType == 0x80) {
             // Only unnamed stream ($DATA) represents the main file content
@@ -277,6 +285,25 @@ void CFileCollector::ProcessMftRun(
           dwAttrOffset += pAttrHeader->Length;
         }
 
+        // Record $DATA size and $STANDARD_INFORMATION timestamp for multi-record
+        // files ($ATTRIBUTE_LIST / extension records) keyed by base FRN so base
+        // and extension records can be merged regardless of MFT order.
+        if (hasAttributeList || pHeader->BaseFileRecord != 0) {
+          DWORDLONG baseFrn = (pHeader->BaseFileRecord != 0)
+                                  ? GetMftRecordIndex(pHeader->BaseFileRecord)
+                                  : currentRecordIndex;
+          if (foundDataAttribute && info.type != FileType::Folder) {
+            auto &meta = extMetaMap[baseFrn];
+            meta.fileSize = info.fileSize;
+            meta.hasSize = true;
+          }
+          if (hasStdInfoTime) {
+            auto &meta = extMetaMap[baseFrn];
+            meta.lastWriteTime = info.lastWriteTime;
+            meta.hasTime = true;
+          }
+        }
+
         if (info.type == FileType::Folder) {
           info.fileSize = 0;
         } else {
@@ -289,29 +316,22 @@ void CFileCollector::ProcessMftRun(
           }
         }
 
-        if (!foundDataAttribute && hasAttributeList &&
-            info.type != FileType::Folder && info.fileSize == 0) {
-          FILE_ID_DESCRIPTOR idDesc = {0};
-          idDesc.dwSize = sizeof(FILE_ID_DESCRIPTOR);
-          idDesc.Type = FileIdType;
-          idDesc.FileId.QuadPart = info.fileId;
-
-          HANDLE hFile = ::OpenFileById(
-              hVolume, &idDesc, FILE_READ_ATTRIBUTES,
-              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, 0);
-
-          if (hFile != INVALID_HANDLE_VALUE) {
-            FILE_STANDARD_INFO stdInfo = {0};
-            if (::GetFileInformationByHandleEx(hFile, FileStandardInfo,
-                                               &stdInfo, sizeof(stdInfo))) {
-              info.fileSize =
-                  static_cast<ULONGLONG>(stdInfo.EndOfFile.QuadPart);
-            }
-            ::CloseHandle(hFile);
-          }
+        // Fallback timestamp from $FILE_NAME when $STANDARD_INFORMATION (0x10)
+        // is not in this MFT record (e.g., NTFS extension records for large/
+        // fragmented video files).
+        if (info.lastWriteTime.dwLowDateTime == 0 &&
+            info.lastWriteTime.dwHighDateTime == 0 && fnLastWriteTime != 0) {
+          info.lastWriteTime.dwLowDateTime =
+              static_cast<DWORD>(fnLastWriteTime & 0xFFFFFFFF);
+          info.lastWriteTime.dwHighDateTime =
+              static_cast<DWORD>(fnLastWriteTime >> 32);
         }
 
         if (hasFileName && !info.name.empty() && info.name[0] != L'$') {
+          if (pHeader->BaseFileRecord != 0) {
+            info.fileId = pHeader->BaseFileRecord;
+          }
+
           if (info.type == FileType::Folder) {
             FolderNode node;
             node.name = info.name;
@@ -426,6 +446,7 @@ bool CFileCollector::EnumerateMftDataRuns(wchar_t driveLetter) {
   }
 
   std::unordered_map<DWORDLONG, FolderNode> folderMap;
+  std::unordered_map<DWORDLONG, ExtRecordMeta> extMetaMap;
   ULONGLONG currentLcn = 0;
   ULONGLONG currentRecordIndex = 0;
   const BYTE *pRun = pRunList;
@@ -445,7 +466,28 @@ bool CFileCollector::EnumerateMftDataRuns(wchar_t driveLetter) {
     currentLcn += runOffset;
 
     ProcessMftRun(hVolume, currentLcn, runLength, bytesPerCluster,
-                  bytesPerRecord, driveLetter, currentRecordIndex, folderMap);
+                  bytesPerRecord, driveLetter, currentRecordIndex, folderMap,
+                  extMetaMap);
+  }
+
+  // Merge $DATA size and $STANDARD_INFORMATION timestamps collected from
+  // base/extension MFT records for multi-record ($ATTRIBUTE_LIST) files.
+  if (!extMetaMap.empty()) {
+    const size_t totalFiles = _fileList.size();
+    for (size_t i = startFileIdx; i < totalFiles; ++i) {
+      auto &file = _fileList[i];
+      DWORDLONG baseFrn = GetMftRecordIndex(file.fileId);
+      auto it = extMetaMap.find(baseFrn);
+      if (it != extMetaMap.end()) {
+        if (file.type != FileType::Folder && it->second.hasSize &&
+            it->second.fileSize > 0) {
+          file.fileSize = it->second.fileSize;
+        }
+        if (it->second.hasTime) {
+          file.lastWriteTime = it->second.lastWriteTime;
+        }
+      }
+    }
   }
 
   buildPathPool(driveLetter, folderMap, startFileIdx);
