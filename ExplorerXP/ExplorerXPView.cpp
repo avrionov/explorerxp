@@ -1700,11 +1700,8 @@ void CExplorerXPView::OnActivateView(BOOL bActivate, CView *pActivateView,
                                      CView *pDeactiveView) {
   if (bActivate) {
     SyncUI(m_Root);
-    // m_pGridCtrl->SetGridBkColor (::GetSysColor (COLOR_WINDOW));
-  } else
-    // m_pGridCtrl->SetGridBkColor (::GetSysColor (COLOR_3DFACE));
-
-    CView::OnActivateView(bActivate, pActivateView, pDeactiveView);
+  }
+  CView::OnActivateView(bActivate, pActivateView, pDeactiveView);
 }
 
 BOOL CExplorerXPView::PreTranslateMessage(MSG *pMsg) {

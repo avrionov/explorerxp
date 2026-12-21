@@ -11,7 +11,7 @@
 */
 
 #include "stdafx.h"
-#include "resource.h"       // main symbols
+#include "resource.h"
 #include "WindowTabCtrl.h"
 #include "globals.h"
 #include "ExplorerXPView.h"
@@ -19,595 +19,847 @@
 #include "SplitPath.h"
 #include "FileShellAttributes.h"
 
-#include "debug_new.h"
+#include <algorithm>
 
-#define CX_BORDER  1
-#define CY_BORDER  1
+#ifdef _DEBUG
+#define new DEBUG_NEW
+#endif
 
-// TODO: Uncomment the ff. (__NO_RIGHTCLICK_SEL) if you do not wish to have the 
-//       tab selected, when right-clicked.
-#define  __NO_RIGHTCLICK_SEL
+namespace {
 
+constexpr COLORREF CLR_STRIP_BG        = RGB(238, 238, 238);
+constexpr COLORREF CLR_STRIP_BORDER    = RGB(204, 204, 204);
+constexpr COLORREF CLR_TAB_DIVIDER     = RGB(208, 208, 208);
+constexpr COLORREF CLR_TAB_ACTIVE_BG   = RGB(255, 255, 255);
+constexpr COLORREF CLR_TAB_HOVER_BG    = RGB(224, 224, 224);
+constexpr COLORREF CLR_TAB_DROP_BG     = RGB(204, 228, 247);
+constexpr COLORREF CLR_ACCENT_BLUE     = RGB(0, 120, 215);
+constexpr COLORREF CLR_TEXT_ACTIVE     = RGB(16, 16, 16);
+constexpr COLORREF CLR_TEXT_INACTIVE   = RGB(64, 64, 64);
+constexpr COLORREF CLR_CLOSE_ICON      = RGB(105, 105, 105);
+constexpr COLORREF CLR_CLOSE_HOVER_BG  = RGB(232, 17, 35);
+constexpr COLORREF CLR_CLOSE_HOVER_FG  = RGB(255, 255, 255);
+constexpr COLORREF CLR_SCROLL_ENABLED  = RGB(60, 60, 60);
+constexpr COLORREF CLR_SCROLL_DISABLED = RGB(175, 175, 175);
+
+} // namespace
+
+int GetFolderIconEx(const TCHAR* folder) {
+	if (_tcsicmp(folder, CONST_MYCOMPUTER) == 0)
+		return gnMyComputer;
+
+	if (_tcsicmp(folder, CONST_RECYCLEBIN) == 0) {
+		ITEMIDLIST* pidl_recycle = nullptr;
+		if (SUCCEEDED(::SHGetSpecialFolderLocation(NULL, CSIDL_BITBUCKET, &pidl_recycle)) &&
+		    pidl_recycle) {
+			SHFILEINFO sfi = {};
+			::SHGetFileInfo(reinterpret_cast<LPCTSTR>(pidl_recycle), 0, &sfi, sizeof(sfi),
+			                SHGFI_PIDL | SHGFI_DISPLAYNAME | SHGFI_SYSICONINDEX |
+			                    SHGFI_SMALLICON | SHGFI_LINKOVERLAY);
+			::CoTaskMemFree(pidl_recycle);
+			return sfi.iIcon;
+		}
+	}
+	return CFileShellAttributes::GetFileIcon(folder);
+}
 
 /////////////////////////////////////////////////////////////////////////////
 // CWindowTabCtrl
 
-CWindowTabCtrl::CWindowTabCtrl() : m_bDisplayIcons(TRUE)
-{
-	m_crSelColor    = RGB(  0,  0, 255);
-	m_crUnselColor  = RGB( 50, 50,  50);
-	m_crDocModified = RGB(255,  0,   0);
-	
-	// Get the current font
-	LOGFONT lFont;
-	memset(&lFont, 0, sizeof(LOGFONT));
-	NONCLIENTMETRICS ncm;
-	ncm.cbSize = sizeof(NONCLIENTMETRICS);
-	VERIFY(SystemParametersInfo(SPI_GETNONCLIENTMETRICS, 
-		sizeof(NONCLIENTMETRICS), &ncm, 0));
-	lFont = ncm.lfMessageFont; 
-	
-	// Create the "Selected" font
-	m_SelFont.CreateFontIndirect(&lFont);
-	// Create the "UnSelected" font
-	m_UnselFont.CreateFontIndirect(&lFont);
+CWindowTabCtrl::CWindowTabCtrl()
+    : m_nCurSel(-1),
+      m_nHoverTab(-1),
+      m_bHoverClose(false),
+      m_nDropTab(-1),
+      m_nScrollOffset(0),
+      m_nTotalTabsWidth(0),
+      m_nHoverScroll(0),
+      m_bTabsOnBottom(false),
+      m_bTrackingMouse(false),
+      m_nIdealHeight(30),
+      m_nDpi(96),
+      m_nToolTipTab(-1),
+      m_bToolTipClose(false) {
+	InitFonts();
 }
 
-CWindowTabCtrl::~CWindowTabCtrl()
-{
+CWindowTabCtrl::~CWindowTabCtrl() {
 	m_SelFont.DeleteObject();
 	m_UnselFont.DeleteObject();
 }
 
-
-BEGIN_MESSAGE_MAP(CWindowTabCtrl, CTabCtrl)
-	//{{AFX_MSG_MAP(CWindowTabCtrl)
-	ON_NOTIFY_REFLECT(TCN_SELCHANGE, OnSelchange)
-	//ON_NOTIFY_REFLECT(TCN_GETOBJECT, OnGetObject)	
-	ON_NOTIFY_REFLECT(NM_DBLCLK, OnDoubleClick)
+BEGIN_MESSAGE_MAP(CWindowTabCtrl, CWnd)
 	ON_WM_CREATE()
+	ON_WM_DESTROY()
+	ON_WM_SIZE()
+	ON_WM_ERASEBKGND()
+	ON_WM_PAINT()
+	ON_WM_LBUTTONDOWN()
+	ON_WM_LBUTTONDBLCLK()
+	ON_WM_MBUTTONDOWN()
 	ON_WM_RBUTTONDOWN()
-	//}}AFX_MSG_MAP
+	ON_WM_MOUSEMOVE()
+	ON_MESSAGE(WM_MOUSELEAVE, OnMouseLeave)
+	ON_WM_MOUSEWHEEL()
 END_MESSAGE_MAP()
 
-/////////////////////////////////////////////////////////////////////////////
-// CWindowTabCtrl message handlers
+void CWindowTabCtrl::InitFonts() {
+	m_SelFont.DeleteObject();
+	m_UnselFont.DeleteObject();
 
-void CWindowTabCtrl::OnSelchange(NMHDR* pNMHDR, LRESULT* pResult) 
-{
-	if (pNMHDR->hwndFrom == NULL)
-		return;                    // just to avoid level 4 compilation warning
+	HDC hScreenDC = ::GetDC(NULL);
+	m_nDpi = hScreenDC ? ::GetDeviceCaps(hScreenDC, LOGPIXELSX) : 96;
 
-	int idx = GetCurSel();
-
-	
-	CString szLabel;
-	TCITEM tci;	
-	tci.mask = TCIF_PARAM ;
-	GetItem(idx, &tci);
-
-	CMDIChildWnd* pChild = reinterpret_cast<CMDIChildWnd*>(tci.lParam);
-
-	CMDIFrameWnd *pMDIFrame =  static_cast<CMDIFrameWnd*>(AfxGetMainWnd());
-
-	//BOOL bMaximized;
-
-	//CMDIChildWnd *pActiveChild = pMDIFrame->MDIGetActive (&bMaximized);
-
-	pChild->GetWindowText (szLabel);
-	/*
-	if (bMaximized)
-	{
-		DisableSync();
-		if (pChild)
-			while (pActiveChild != pChild)
-			{
-				pMDIFrame->MDINext ();
-				pActiveChild = pMDIFrame->MDIGetActive (&bMaximized);
-			}
-			EnableSync();
-			SyncUI (szLabel);
+	LOGFONT lf = {};
+	NONCLIENTMETRICS ncm = {};
+	ncm.cbSize = sizeof(ncm);
+	if (::SystemParametersInfo(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+		lf = ncm.lfMessageFont;
+	} else {
+		_tcscpy_s(lf.lfFaceName, _T("Segoe UI"));
 	}
-   else
-	if (pChild)
-*/
-		pMDIFrame->MDIActivate(pChild);	
-	
-	*pResult = 0;
-}
-/*
-void CWindowTabCtrl::OnGetObject(NMHDR* pNMHDR, LRESULT* pResult)
-{
-	*pResult = 0;
-}*/
 
-void CWindowTabCtrl::SetIconDisplay(BOOL bDisplayIt)
-{
-	m_bDisplayIcons = bDisplayIt;
-	Invalidate();
+	// Use the standard system UI message font so tab text matches the rest of the UI
+	lf.lfQuality = CLEARTYPE_QUALITY;
+
+	lf.lfWeight = FW_NORMAL;
+	m_UnselFont.CreateFontIndirect(&lf);
+
+	lf.lfWeight = FW_BOLD;
+	m_SelFont.CreateFontIndirect(&lf);
+
+	if (hScreenDC) {
+		HFONT hOld = static_cast<HFONT>(::SelectObject(hScreenDC, m_SelFont.GetSafeHandle()));
+		TEXTMETRIC tm = {};
+		::GetTextMetrics(hScreenDC, &tm);
+		if (hOld)
+			::SelectObject(hScreenDC, hOld);
+		::ReleaseDC(NULL, hScreenDC);
+
+		int padY = ::MulDiv(10, m_nDpi, 96);
+		m_nIdealHeight = (std::max)(::MulDiv(24, m_nDpi, 96),
+		                            static_cast<int>(tm.tmHeight + tm.tmExternalLeading) + padY);
+	}
 }
 
-int CWindowTabCtrl::OnCreate(LPCREATESTRUCT lpCreateStruct) 
-{
-	if (CTabCtrl::OnCreate(lpCreateStruct) == -1)
-	{
-		TRACE(_T("OnCreate function call failed!"));
+BOOL CWindowTabCtrl::Create(DWORD dwStyle, const RECT& rect, CWnd* pParentWnd, UINT nID) {
+	CString clsName = AfxRegisterWndClass(
+	    CS_DBLCLKS, ::LoadCursor(NULL, IDC_ARROW), NULL, NULL);
+	return CWnd::Create(clsName, _T(""), dwStyle, rect, pParentWnd, nID);
+}
+
+int CWindowTabCtrl::OnCreate(LPCREATESTRUCT lpCreateStruct) {
+	if (CWnd::OnCreate(lpCreateStruct) == -1)
 		return -1;
+
+	InitFonts();
+
+	if (m_ToolTip.Create(this, TTS_ALWAYSTIP | TTS_NOPREFIX)) {
+		m_ToolTip.AddTool(this, _T(""));
+		m_ToolTip.SetMaxTipWidth(600);
+		m_ToolTip.Activate(TRUE);
 	}
-	
-	//ModifyStyle(0, TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH);
-	
-	HFONT hFont  = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-	CFont* pFont = CFont::FromHandle(hFont);
-	SetFont(pFont);
-	
-	m_DropTarget.Register (this);
-	
+
+	m_DropTarget.Register(this);
 	return 0;
 }
 
-int GetFolderIconEx (const TCHAR *folder)
-{
-	if (_tcsicmp (folder, CONST_MYCOMPUTER) == 0)
-		return gnMyComputer;
-
-	if (_tcsicmp (folder, CONST_RECYCLEBIN) == 0)
-	{
-		ITEMIDLIST*   pidl_mycomputer;	
-		SHGetSpecialFolderLocation (NULL, CSIDL_BITBUCKET, &pidl_mycomputer);	
-		SHFILEINFO     sfi = {};
-		
-		SHGetFileInfo((LPCTSTR)pidl_mycomputer, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_DISPLAYNAME| SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_LINKOVERLAY);	
-		return sfi.iIcon;
-	}
-	return CFileShellAttributes::GetFileIcon (folder);
+void CWindowTabCtrl::OnDestroy() {
+	m_DropTarget.Revoke();
+	CWnd::OnDestroy();
 }
 
-void CWindowTabCtrl::GetTabText (int index, CString &text)
-{
-	TCHAR szLabel[_SPLIT_MAX_PATH];
-	TCITEM tci;
-
-	text.Empty();
-
-	tci.mask       = TCIF_TEXT ;
-	tci.pszText    = szLabel;     
-	tci.cchTextMax = _SPLIT_MAX_PATH - 1;    	
-	if (!GetItem(index, &tci)) 
-		return;
-
-	text = szLabel;
+int CWindowTabCtrl::GetIdealHeight() const {
+	return m_nIdealHeight;
 }
 
-#ifdef _XOXO
-void CWindowTabCtrl::DrawItem(LPDRAWITEMSTRUCT lpDrawItemStruct) 
-{
-	ASSERT(IsWindow(m_hWnd));
-
-	CRect rcTab   =  CRect(&(lpDrawItemStruct->rcItem));
-	int nTabIndex = lpDrawItemStruct->itemID;
-	if (nTabIndex < 0 || nTabIndex >= GetItemCount())
-		return;
-	
-	BOOL bSelected = (nTabIndex == GetCurSel());
-	
-	TCHAR szLabel[_SPLIT_MAX_PATH];
-	TCITEM tci;
-	tci.mask       = TCIF_TEXT | TCIF_IMAGE | TCIF_PARAM;
-	tci.pszText    = szLabel;     
-	tci.cchTextMax = _SPLIT_MAX_PATH - 1;    	
-	if (!GetItem(nTabIndex, &tci)) 
-		return;
-	
-	CDC dc;
-	if (lpDrawItemStruct->hDC == NULL)
-		return;
-
-	if (!dc.Attach(lpDrawItemStruct->hDC)) 
-		return;
-	
-	DWORD dwStyle = GetStyle();
-    rcTab.NormalizeRect();
-	if ((dwStyle & TCS_BOTTOM) == 0)
-	{
-		rcTab.DeflateRect(CX_BORDER, CY_BORDER);
-		//rcTab.top += ::GetSystemMetrics(SM_CYEDGE);
-	}
-	
-	dc.SetBkMode(TRANSPARENT);
-	dc.FillSolidRect(rcTab, ::GetSysColor(COLOR_BTNFACE));
-	
-	CMDIChildWnd* pChild = reinterpret_cast<CMDIChildWnd*>(tci.lParam);
-	if (pChild == NULL)
-		return;
-	// Get the active view attached to the active MDI child window.
-	CView* pView = reinterpret_cast<CView*>(pChild->GetActiveView());
-	if (pView == NULL)
-		return;
-
-	CDocument* pDoc = pView->GetDocument();
-	if (pDoc == NULL)
-		return;
-
-	// Draw image
-	if (m_bDisplayIcons)
-	{
-		int iImage = GetFolderIconEx (szLabel);
-		
-		CImageList*   pImageList = GetSysImageList();
-
-		rcTab.left += 1;//TODO--dc.GetTextExtent(_T(" ")).cx;		// Set a little margin
-		
-		// Get the height of image 
-		IMAGEINFO info;
-		if (pImageList->GetImageInfo(iImage, &info))
-		{
-			CRect ImageRect(info.rcImage);
-			int nYpos = rcTab.top + (rcTab.Height() - ImageRect.Height()) / 2;
-		
-			pImageList->Draw(&dc, iImage, CPoint(rcTab.left, nYpos), ILD_TRANSPARENT);
-			rcTab.left += ImageRect.Width() + 2;
+void CWindowTabCtrl::SetTabsOnBottom(bool bBottom) {
+	if (m_bTabsOnBottom != bBottom) {
+		m_bTabsOnBottom = bBottom;
+		if (::IsWindow(m_hWnd)) {
+			RecalcLayout();
+			Invalidate(FALSE);
 		}
 	}
-
-	if (bSelected) 
-	{
-		if (pDoc->IsModified())
-			dc.SetTextColor(m_crDocModified);
-		else
-			dc.SetTextColor(m_crSelColor);
-		dc.SelectObject(&m_SelFont);
-		//rcTab.top -= ::GetSystemMetrics(SM_CYEDGE);
-	} 
-	else 
-	{
-		if (pDoc->IsModified())
-			dc.SetTextColor(m_crDocModified);
-		else
-			dc.SetTextColor(m_crUnselColor);
-		dc.SelectObject(&m_UnselFont);
-	}
-	
-	int len = _tcslen (szLabel);
-
-	if (len)
-	{
-		if (szLabel[len-1] == '\\')
-			szLabel[len-1] = 0;
-		CSplitPath path(szLabel);
-
-		dc.DrawText(szLabel, rcTab, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_PATH_ELLIPSIS /*| DT_END_ELLIPSIS*/);
-		//dc.DrawText(path.GetFName(), rcTab, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-	}
-	
-	dc.Detach();
 }
 
+void CWindowTabCtrl::SetCurSel(int nIndex) {
+	if (nIndex < -1 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return;
+	if (m_nCurSel == nIndex)
+		return;
 
-/////////////////////////////////////////////////////////////////////////////
-// CWindowTabCtrl operations
-
-void CWindowTabCtrl::SetColors(COLORREF crSelColor, COLORREF crUnselColor, 
-							   COLORREF crDocModified)
-{
-	if ((crSelColor != CLR_NONE) || (crSelColor != CLR_DEFAULT))
-		m_crSelColor    = crSelColor;
-	if ((crUnselColor != CLR_NONE) || (crUnselColor != CLR_DEFAULT))
-		m_crUnselColor  = crUnselColor;
-	if ((crDocModified != CLR_NONE) || (crDocModified != CLR_DEFAULT))
-		m_crDocModified = crDocModified;
-
-	Invalidate();
-}
-
-void CWindowTabCtrl::SetFonts(CFont* pSelFont, CFont* pUnselFont)
-{
-	ASSERT(pSelFont && pUnselFont);
-
-	LOGFONT lFont;
-	memset(&lFont, 0, sizeof(LOGFONT));
-	int nSelHeight = 0, nUnselHeight = 0;
-
-	m_SelFont.DeleteObject();
-	m_UnselFont.DeleteObject();
-
-	pSelFont->GetLogFont(&lFont);
-	m_SelFont.CreateFontIndirect(&lFont);
-	nSelHeight = lFont.lfHeight;
-
-	pUnselFont->GetLogFont(&lFont);
-	m_UnselFont.CreateFontIndirect(&lFont);
-	nUnselHeight = lFont.lfHeight;
-
-	SetFont((nSelHeight > nUnselHeight) ? &m_SelFont : &m_UnselFont);
-}
-
-void CWindowTabCtrl::SetFonts(CFont* pFont, BOOL bSelFont)
-{
-	ASSERT(pFont);
-
-	LOGFONT lFont;
-	memset(&lFont, 0, sizeof(LOGFONT));
-
-	if (bSelFont)
-	{
-		m_SelFont.DeleteObject();
-		pFont->GetLogFont(&lFont);
-		m_SelFont.CreateFontIndirect(&lFont);
-		SetFont(&m_SelFont);
+	m_nCurSel = nIndex;
+	RecalcLayout();
+	if (m_nCurSel >= 0) {
+		EnsureVisible(m_nCurSel);
 	}
-	else
-	{
-		m_UnselFont.DeleteObject();
-		pFont->GetLogFont(&lFont);
-		m_UnselFont.CreateFontIndirect(&lFont);
-		SetFont(&m_UnselFont);
+	if (::IsWindow(m_hWnd))
+		Invalidate(FALSE);
+}
+
+int CWindowTabCtrl::InsertTab(int nIndex, const CString& label, const CString& fullPath,
+                              CMDIChildWnd* pChild, int iconIndex) {
+	if (nIndex < 0 || nIndex > static_cast<int>(m_Tabs.size()))
+		nIndex = static_cast<int>(m_Tabs.size());
+
+	TabItem item;
+	item.label = label;
+	item.fullPath = fullPath;
+	item.pChild = pChild;
+	item.iconIndex = iconIndex;
+	m_Tabs.insert(m_Tabs.begin() + nIndex, std::move(item));
+
+	if (m_nCurSel >= nIndex)
+		++m_nCurSel;
+
+	RecalcLayout();
+	if (::IsWindow(m_hWnd))
+		Invalidate(FALSE);
+	return nIndex;
+}
+
+void CWindowTabCtrl::DeleteTab(int nIndex) {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return;
+
+	m_Tabs.erase(m_Tabs.begin() + nIndex);
+	if (m_nCurSel == nIndex) {
+		m_nCurSel = -1;
+	} else if (m_nCurSel > nIndex) {
+		--m_nCurSel;
+	}
+	if (m_nHoverTab == nIndex) {
+		m_nHoverTab = -1;
+		m_bHoverClose = false;
+	} else if (m_nHoverTab > nIndex) {
+		--m_nHoverTab;
+	}
+	if (m_nDropTab == nIndex)
+		m_nDropTab = -1;
+
+	RecalcLayout();
+	if (::IsWindow(m_hWnd))
+		Invalidate(FALSE);
+}
+
+void CWindowTabCtrl::DeleteAllTabs() {
+	m_Tabs.clear();
+	m_nCurSel = -1;
+	m_nHoverTab = -1;
+	m_bHoverClose = false;
+	m_nDropTab = -1;
+	m_nScrollOffset = 0;
+	m_nTotalTabsWidth = 0;
+	if (::IsWindow(m_hWnd))
+		Invalidate(FALSE);
+}
+
+void CWindowTabCtrl::SetTabText(int nIndex, const CString& label, const CString& fullPath) {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return;
+
+	if (m_Tabs[nIndex].label != label || m_Tabs[nIndex].fullPath != fullPath) {
+		m_Tabs[nIndex].label = label;
+		m_Tabs[nIndex].fullPath = fullPath;
+		RecalcLayout();
+		if (::IsWindow(m_hWnd))
+			Invalidate(FALSE);
 	}
 }
 
-void CWindowTabCtrl::SetFonts(int nSelWeight,   BOOL bSelItalic,   BOOL bSelUnderline,
-						  int nUnselWeight, BOOL bUnselItalic, BOOL bUnselUnderline)
-{
-	// Free any memory currently used by the fonts.
-	m_SelFont.DeleteObject();
-	m_UnselFont.DeleteObject();
-
-	// Get the current font
-	LOGFONT lFont;
-	memset(&lFont, 0, sizeof(LOGFONT));
-	CFont* pFont = GetFont();
-	if (pFont)
-		pFont->GetLogFont(&lFont);
-	else 
-	{
-		NONCLIENTMETRICS ncm;
-		ncm.cbSize = sizeof(NONCLIENTMETRICS);
-		VERIFY(SystemParametersInfo(SPI_GETNONCLIENTMETRICS, 
-			sizeof(NONCLIENTMETRICS), &ncm, 0));
-		lFont = ncm.lfMessageFont; 
+void CWindowTabCtrl::GetTabText(int nIndex, CString& text) const {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size())) {
+		text.Empty();
+		return;
 	}
-
-	// Create the "Selected" font
-	lFont.lfWeight    = static_cast<LONG>(nSelWeight);
-	lFont.lfItalic    = static_cast<BYTE>(bSelItalic);
-	lFont.lfUnderline = static_cast<BYTE>(bSelUnderline);
-	m_SelFont.CreateFontIndirect(&lFont);
-
-	// Create the "Unselected" font
-	lFont.lfWeight    = static_cast<LONG>(nUnselWeight);
-	lFont.lfItalic    = static_cast<BYTE>(bUnselItalic);
-	lFont.lfUnderline = static_cast<BYTE>(bUnselUnderline);
-	m_UnselFont.CreateFontIndirect(&lFont);
-
-	SetFont((nSelWeight > nUnselWeight) ? &m_SelFont : &m_UnselFont);
+	text = m_Tabs[nIndex].label;
 }
 
-#endif
+CString CWindowTabCtrl::GetTabFullPath(int nIndex) const {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return EMPTYSTR;
+	return m_Tabs[nIndex].fullPath;
+}
 
-void CWindowTabCtrl::OnRButtonDown(UINT nFlags, CPoint point) 
-{
-#ifndef __NO_RIGHTCLICK_SEL
-	// Select the tab which is clicked and activate the attached view
-    TCHITTESTINFO   hti;
-    
-    hti.pt = CPoint(GetMessagePos());
-    ScreenToClient(&hti.pt);
-    int iTab = HitTest(&hti);
-    if (iTab < 0)
-        return;
-	SetCurSel(iTab);                    // Select it
+CExplorerXPView* CWindowTabCtrl::GetView(int iID) const {
+	CMDIChildWnd* pChild = GetMDIChild(iID);
+	if (!pChild)
+		return nullptr;
+	return reinterpret_cast<CExplorerXPView*>(pChild->GetActiveView());
+}
 
-	TCITEM tci;
-	tci.mask = TCIF_PARAM;
-	GetItem(iTab, &tci);
+CMDIChildWnd* CWindowTabCtrl::GetMDIChild(int iID) const {
+	if (iID < 0 || iID >= static_cast<int>(m_Tabs.size()))
+		return nullptr;
+	return m_Tabs[iID].pChild;
+}
 
-	CMDIChildWnd* pChild = reinterpret_cast<CMDIChildWnd*>(tci.lParam);
-	static_cast<CMDIFrameWnd*>(AfxGetMainWnd())->MDIActivate(pChild);
-#endif //__NO_RIGHTCLICK_SEL
+void CWindowTabCtrl::OnSize(UINT nType, int cx, int cy) {
+	CWnd::OnSize(nType, cx, cy);
+	RecalcLayout();
+	Invalidate(FALSE);
+}
 
-	// Now, process the popup menu for the tab control
-	CExplorerXPView *pView = NULL;
-	TCHITTESTINFO hi;	
-	hi.pt = point;
-	int item = HitTest (&hi);
+void CWindowTabCtrl::RecalcLayout() {
+	if (!::IsWindow(m_hWnd))
+		return;
 
-	if (hi.flags != TCHT_NOWHERE)		
-		pView = GetView (item);
+	CRect rcClient;
+	GetClientRect(rcClient);
+	if (rcClient.IsRectEmpty())
+		return;
 
-	POINT  ptScreen = point;	
-	ClientToScreen(&ptScreen);
+	CClientDC dc(this);
+	CFont* pOldFont = dc.SelectObject(&m_SelFont);
 
-	CMenu menu;
-	menu.LoadMenu (IDR_TABMENU);
-	CMenu *pPopup = menu.GetSubMenu (0);
+	const int padLeft = ::MulDiv(10, m_nDpi, 96);
+	const int padRight = ::MulDiv(6, m_nDpi, 96);
+	const int closeSize = ::MulDiv(16, m_nDpi, 96);
+	const int closeGap = ::MulDiv(6, m_nDpi, 96);
+	const int minTabW = ::MulDiv(72, m_nDpi, 96);
+	const int maxTabW = ::MulDiv(260, m_nDpi, 96);
+	const int scrollBtnW = ::MulDiv(22, m_nDpi, 96);
+	const int startX = ::MulDiv(2, m_nDpi, 96);
 
-	CWnd *pWnd = AfxGetMainWnd ();
+	std::vector<int> widths;
+	widths.reserve(m_Tabs.size());
+	int totalW = 0;
 
-	DWORD result = pPopup->TrackPopupMenu(TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, ptScreen.x, ptScreen.y, pWnd);
-	
-	switch (result)
-	{
-		case ID_FILE_CLOSE:
-			if (pView)
-			{	
-				CExplorerXPDoc *pDoc = pView->GetDocument();
-				pDoc->OnCloseDocument();			
-				return;
+	for (const auto& tab : m_Tabs) {
+		CSize sz = dc.GetTextExtent(tab.label);
+		int w = padLeft + sz.cx + closeGap + closeSize + padRight;
+		w = (std::max)(minTabW, (std::min)(maxTabW, w));
+		widths.push_back(w);
+		totalW += w;
+	}
+
+	if (pOldFont)
+		dc.SelectObject(pOldFont);
+
+	m_nTotalTabsWidth = totalW;
+
+	bool bNeedsScroll = (startX + totalW > rcClient.Width() - 2);
+	if (bNeedsScroll) {
+		int rightEdge = rcClient.Width() - 2;
+		m_rcScrollRight = CRect(rightEdge - scrollBtnW, 2, rightEdge, rcClient.Height() - 2);
+		m_rcScrollLeft = CRect(m_rcScrollRight.left - scrollBtnW, 2, m_rcScrollRight.left,
+		                       rcClient.Height() - 2);
+		m_rcTabsArea = CRect(startX, 0, m_rcScrollLeft.left - 2, rcClient.Height());
+
+		int maxScroll = (std::max)(0, totalW - m_rcTabsArea.Width());
+		m_nScrollOffset = (std::max)(0, (std::min)(m_nScrollOffset, maxScroll));
+	} else {
+		m_rcScrollLeft.SetRectEmpty();
+		m_rcScrollRight.SetRectEmpty();
+		m_rcTabsArea = CRect(startX, 0, rcClient.Width() - 2, rcClient.Height());
+		m_nScrollOffset = 0;
+	}
+
+	int x = m_rcTabsArea.left - m_nScrollOffset;
+	int tabTop = m_bTabsOnBottom ? 0 : 2;
+	int tabBottom = m_bTabsOnBottom ? rcClient.Height() - 2 : rcClient.Height();
+
+	for (size_t i = 0; i < m_Tabs.size(); ++i) {
+		int w = widths[i];
+		m_Tabs[i].rect = CRect(x, tabTop, x + w, tabBottom);
+
+		int cyMid = (tabTop + tabBottom) / 2;
+		int cxRight = x + w - padRight;
+		m_Tabs[i].closeRect = CRect(cxRight - closeSize, cyMid - closeSize / 2,
+		                            cxRight, cyMid - closeSize / 2 + closeSize);
+		x += w;
+	}
+}
+
+void CWindowTabCtrl::EnsureVisible(int nIndex) {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return;
+	if (m_rcTabsArea.IsRectEmpty())
+		return;
+
+	const CRect& rcTab = m_Tabs[nIndex].rect;
+	int delta = 0;
+	if (rcTab.left < m_rcTabsArea.left) {
+		delta = rcTab.left - m_rcTabsArea.left;
+	} else if (rcTab.right > m_rcTabsArea.right) {
+		delta = rcTab.right - m_rcTabsArea.right;
+	}
+	if (delta != 0) {
+		m_nScrollOffset += delta;
+		RecalcLayout();
+	}
+}
+
+int CWindowTabCtrl::HitTestTab(CPoint pt, bool* pbOnClose) const {
+	if (pbOnClose)
+		*pbOnClose = false;
+
+	if (!m_rcTabsArea.PtInRect(pt))
+		return -1;
+
+	for (size_t i = 0; i < m_Tabs.size(); ++i) {
+		if (m_Tabs[i].rect.PtInRect(pt)) {
+			if (pbOnClose && m_Tabs[i].closeRect.PtInRect(pt)) {
+				*pbOnClose = true;
 			}
-		  break;		
-		case ID_XX_CLOSEOTHERTABS:
-			if (pView)
-			{
-				CExplorerXPDoc *pDoc = pView->GetDocument();				
-				pDoc->CanClose (FALSE);
-				pWnd->SendMessage (WM_COMMAND, ID_WINDOWS_CLOSE_ALL);		
-				pDoc->CanClose (TRUE);
-			}
-			break;
-		default:
-			AfxGetMainWnd()->SendMessage(WM_COMMAND, result);
-			break;
-	}	
-	
-	CTabCtrl::OnRButtonDown(nFlags, point);
-}
-
-void CWindowTabCtrl::SetTabStyle(BOOL bButtons, BOOL bFlatButtons)
-{
-	DWORD dwAdd          = 0;
-	DWORD dwCurrentStyle = GetStyle();
-
-	if (!bButtons && (dwCurrentStyle & TCS_BUTTONS))
-	{
-		ModifyStyle(TCS_BUTTONS | TCS_FLATBUTTONS, 0, 0);
-		return;
+			return static_cast<int>(i);
+		}
 	}
-	else if (!bButtons)
-		return;
-		
-	if (bButtons && (dwCurrentStyle & TCS_BUTTONS) && 
-		(dwCurrentStyle & TCS_FLATBUTTONS))
-		return;
-
-	if (bButtons)
-		dwAdd |= TCS_BUTTONS;
-	if (bFlatButtons)
-		dwAdd |= TCS_FLATBUTTONS;
-	ModifyStyle(0, dwAdd, 0);
+	return -1;
 }
 
-
-DROPEFFECT CWindowTabCtrl::OnDragEnter(COleDataObject* pDataObject, DWORD dwKeyState, CPoint point) 
-{
-	DROPEFFECT dwEffect = DROPEFFECT_NONE;
-
-	TCHITTESTINFO hi;
-	
-	hi.pt = point;
-	int item = HitTest (&hi);
-
-	if (hi.flags == TCHT_NOWHERE)
-		return dwEffect;
-
-	CExplorerXPView *pView = GetView (item);
-	if (!pView)
-		return dwEffect;
-	
-		
-	m_DropFiles.clear ();
-	m_DropFolder.Empty ();
-
-	m_LastDropFolder = pView->GetViewer()->GetTitle ();
-
-	if (ReadHDropData (pDataObject, m_DropFiles, m_DropFolder))
-	{
-			dwEffect = pView->GetViewer()->CalcDropEffect (m_DropFiles, m_LastDropFolder, m_DropFolder, dwKeyState);
-	}
-
-    return dwEffect;
-}
-
-DROPEFFECT CWindowTabCtrl::OnDragOver(COleDataObject* pDataObject, DWORD dwKeyState, CPoint point)
-{
-	TCHITTESTINFO hi;
-	
-	hi.pt = point;
-	int item = HitTest (&hi);
-
-	if (hi.flags == TCHT_NOWHERE)
-		return DROPEFFECT_NONE;
-	
-	CExplorerXPView *pView = GetView (item);
-	if (!pView)
-		DROPEFFECT_NONE;
-
-	m_LastDropFolder = pView->GetViewer()->GetTitle ();
-
-	return pView->GetViewer()->CalcDropEffect (m_DropFiles, m_LastDropFolder, m_DropFolder, dwKeyState);;
-	
-}
-
-void CWindowTabCtrl::OnDragLeave()
-{
-	m_DropFolder.Empty ();
-}
-
-BOOL CWindowTabCtrl::OnDrop(COleDataObject* pDataObject, DROPEFFECT dropEffect, CPoint point)
-{
-	TCHITTESTINFO hi;
-	
-	hi.pt = point;
-	int item = HitTest (&hi);
-
-	if (hi.flags == TCHT_NOWHERE)
-		return DROPEFFECT_NONE;
-	
-	CExplorerXPView *pView = GetView (item);
-	if (!pView)
-		return DROPEFFECT_NONE;
-
-	m_LastDropFolder = pView->GetViewer()->GetTitle ();
-
-	pView->GetViewer()->OnDrop (pDataObject, dropEffect, m_LastDropFolder);
-
+BOOL CWindowTabCtrl::OnEraseBkgnd(CDC* /*pDC*/) {
 	return TRUE;
 }
 
-CExplorerXPView *CWindowTabCtrl::GetView(int iID)
-{
-	TCITEM tci;
-    tci.mask = TCIF_PARAM;
-    tci.pszText    = NULL;
-    tci.cchTextMax = NULL;
-    GetItem(iID, &tci);
+void CWindowTabCtrl::OnPaint() {
+	CPaintDC paintDC(this);
+	CRect rcClient;
+	GetClientRect(rcClient);
+	if (rcClient.IsRectEmpty())
+		return;
 
-    CMDIChildWnd* pView = reinterpret_cast<CMDIChildWnd*>(tci.lParam);
-    ASSERT(pView != NULL);
-    ASSERT_KINDOF(CMDIChildWnd, pView);
-    
-	return (CExplorerXPView*)pView->GetActiveView ();
-}
+	CDC dc;
+	dc.CreateCompatibleDC(&paintDC);
+	CBitmap bmp;
+	bmp.CreateCompatibleBitmap(&paintDC, rcClient.Width(), rcClient.Height());
+	CBitmap* pOldBmp = dc.SelectObject(&bmp);
 
-CMDIChildWnd *CWindowTabCtrl::GetMDIChild(int iID)
-{
-	TCITEM tci;
-	tci.mask = TCIF_PARAM;
-	tci.pszText    = NULL;
-	tci.cchTextMax = NULL;
-	GetItem(iID, &tci);
+	// 1. Strip background & separating border line
+	dc.FillSolidRect(rcClient, CLR_STRIP_BG);
+	if (m_bTabsOnBottom) {
+		dc.FillSolidRect(0, 0, rcClient.Width(), 1, CLR_STRIP_BORDER);
+	} else {
+		dc.FillSolidRect(0, rcClient.Height() - 1, rcClient.Width(), 1, CLR_STRIP_BORDER);
+	}
 
-	CMDIChildWnd* pView = reinterpret_cast<CMDIChildWnd*>(tci.lParam);
-	ASSERT(pView != NULL);
-	ASSERT_KINDOF(CMDIChildWnd, pView);
+	// 2. Draw tabs clipped to m_rcTabsArea
+	int savedDC = dc.SaveDC();
+	dc.IntersectClipRect(m_rcTabsArea);
+	dc.SetBkMode(TRANSPARENT);
 
-	return pView;
-}
+	const int padLeft = ::MulDiv(10, m_nDpi, 96);
+	const int closeGap = ::MulDiv(4, m_nDpi, 96);
+	const int accentH = (std::max)(2, ::MulDiv(2, m_nDpi, 96));
 
-void CWindowTabCtrl::OnDoubleClick(NMHDR* pNMHDR, LRESULT* pResult) 
-{
+	for (int i = 0; i < static_cast<int>(m_Tabs.size()); ++i) {
+		const TabItem& tab = m_Tabs[i];
+		if (tab.rect.right <= m_rcTabsArea.left || tab.rect.left >= m_rcTabsArea.right)
+			continue;
 
-}
-/*
-BOOL CWindowTabCtrl::PreTranslateMessage(MSG* pMsg) 
-{
-	if (pMsg->message == WM_MBUTTONDOWN)
-	{
-		TCHITTESTINFO hi;
-		hi.pt = pMsg->pt;
-		ScreenToClient(&hi.pt);
-		int item = HitTest (&hi);
-			
-		CExplorerXPView *pView = NULL;
+		const bool bSelected = (i == m_nCurSel);
+		const bool bHovered = (i == m_nHoverTab);
+		const bool bDropTarget = (i == m_nDropTab);
 
-		if (hi.flags != TCHT_NOWHERE)		
-			pView = GetView (item);
-		
-		if (pView)
-		{
-			CExplorerXPDoc *pDoc = pView->GetDocument();
-			pDoc->OnCloseDocument();						
+		CRect rcTab = tab.rect;
+
+		if (bDropTarget) {
+			dc.FillSolidRect(rcTab, CLR_TAB_DROP_BG);
+			CPen pen(PS_SOLID, 1, CLR_ACCENT_BLUE);
+			CPen* pOldPen = dc.SelectObject(&pen);
+			CBrush* pOldBrush = static_cast<CBrush*>(dc.SelectStockObject(NULL_BRUSH));
+			dc.Rectangle(rcTab);
+			dc.SelectObject(pOldBrush);
+			dc.SelectObject(pOldPen);
+		} else if (bSelected) {
+			dc.FillSolidRect(rcTab, CLR_TAB_ACTIVE_BG);
+
+			// Side borders
+			dc.FillSolidRect(rcTab.left, rcTab.top, 1, rcTab.Height(), CLR_STRIP_BORDER);
+			dc.FillSolidRect(rcTab.right - 1, rcTab.top, 1, rcTab.Height(), CLR_STRIP_BORDER);
+
+			// Accent bar along outer edge
+			if (m_bTabsOnBottom) {
+				dc.FillSolidRect(rcTab.left, rcTab.bottom - accentH, rcTab.Width(), accentH,
+				                 CLR_ACCENT_BLUE);
+			} else {
+				dc.FillSolidRect(rcTab.left, rcTab.top, rcTab.Width(), accentH,
+				                 CLR_ACCENT_BLUE);
+			}
+		} else {
+			if (bHovered) {
+				CRect rcHover = rcTab;
+				if (!m_bTabsOnBottom)
+					rcHover.bottom -= 1;
+				else
+					rcHover.top += 1;
+				dc.FillSolidRect(rcHover, CLR_TAB_HOVER_BG);
+			}
+
+			// Subtle vertical divider between adjacent inactive tabs
+			bool bNextActiveOrHover = (i + 1 == m_nCurSel) || (i + 1 == m_nHoverTab);
+			if (!bHovered && !bNextActiveOrHover && i + 1 < static_cast<int>(m_Tabs.size())) {
+				int divInset = ::MulDiv(6, m_nDpi, 96);
+				dc.FillSolidRect(rcTab.right - 1, rcTab.top + divInset, 1,
+				                 (std::max)(2, rcTab.Height() - divInset * 2), CLR_TAB_DIVIDER);
+			}
 		}
 
+		// Tab label
+		CFont* pOldFont = dc.SelectObject(bSelected ? &m_SelFont : &m_UnselFont);
+		dc.SetTextColor(bSelected ? CLR_TEXT_ACTIVE : CLR_TEXT_INACTIVE);
+
+		CRect rcText = rcTab;
+		rcText.left += padLeft;
+		rcText.right = tab.closeRect.left - closeGap;
+		if (!m_bTabsOnBottom && bSelected)
+			rcText.top += 1;
+
+		if (rcText.Width() > 4) {
+			dc.DrawText(tab.label, rcText,
+			            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+		}
+		if (pOldFont)
+			dc.SelectObject(pOldFont);
+
+		// Per-tab close button (shown on selected or hovered tab)
+		if (bSelected || bHovered) {
+			CRect rcClose = tab.closeRect;
+			bool bCloseHot = bHovered && m_bHoverClose;
+			if (bCloseHot) {
+				dc.FillSolidRect(rcClose, CLR_CLOSE_HOVER_BG);
+			}
+			CPen xPen(PS_SOLID, (std::max)(1, ::MulDiv(1, m_nDpi, 96)),
+			          bCloseHot ? CLR_CLOSE_HOVER_FG : CLR_CLOSE_ICON);
+			CPen* pOldPen = dc.SelectObject(&xPen);
+			int inset = ::MulDiv(4, m_nDpi, 96);
+			int x1 = rcClose.left + inset;
+			int y1 = rcClose.top + inset;
+			int x2 = rcClose.right - inset - 1;
+			int y2 = rcClose.bottom - inset - 1;
+			dc.MoveTo(x1, y1);
+			dc.LineTo(x2 + 1, y2 + 1);
+			dc.MoveTo(x2, y1);
+			dc.LineTo(x1 - 1, y2 + 1);
+			dc.SelectObject(pOldPen);
+		}
 	}
-	return CTabCtrl ::PreTranslateMessage(pMsg);
-}*/
+
+	dc.RestoreDC(savedDC);
+
+	// 3. Draw overflow scroll buttons if needed
+	if (!m_rcScrollLeft.IsRectEmpty() && !m_rcScrollRight.IsRectEmpty()) {
+		int maxScroll = (std::max)(0, m_nTotalTabsWidth - m_rcTabsArea.Width());
+		bool canLeft = (m_nScrollOffset > 0);
+		bool canRight = (m_nScrollOffset < maxScroll);
+
+		auto drawArrowBtn = [&](const CRect& rcBtn, bool bLeft, bool bEnabled, bool bHot) {
+			if (bHot && bEnabled) {
+				dc.FillSolidRect(rcBtn, CLR_TAB_HOVER_BG);
+			}
+			COLORREF clr = bEnabled ? CLR_SCROLL_ENABLED : CLR_SCROLL_DISABLED;
+			CPen pen(PS_SOLID, (std::max)(1, ::MulDiv(1, m_nDpi, 96)), clr);
+			CPen* pOldPen = dc.SelectObject(&pen);
+			int cx = (rcBtn.left + rcBtn.right) / 2;
+			int cy = (rcBtn.top + rcBtn.bottom) / 2;
+			int d = ::MulDiv(3, m_nDpi, 96);
+			if (bLeft) {
+				dc.MoveTo(cx + d / 2, cy - d);
+				dc.LineTo(cx - d / 2 - 1, cy);
+				dc.MoveTo(cx - d / 2, cy);
+				dc.LineTo(cx + d / 2 + 1, cy + d + 1);
+			} else {
+				dc.MoveTo(cx - d / 2, cy - d);
+				dc.LineTo(cx + d / 2 + 1, cy);
+				dc.MoveTo(cx + d / 2, cy);
+				dc.LineTo(cx - d / 2 - 1, cy + d + 1);
+			}
+			dc.SelectObject(pOldPen);
+		};
+
+		drawArrowBtn(m_rcScrollLeft, true, canLeft, m_nHoverScroll == -1);
+		drawArrowBtn(m_rcScrollRight, false, canRight, m_nHoverScroll == 1);
+	}
+
+	paintDC.BitBlt(0, 0, rcClient.Width(), rcClient.Height(), &dc, 0, 0, SRCCOPY);
+	dc.SelectObject(pOldBmp);
+}
+
+void CWindowTabCtrl::ActivateTab(int nIndex) {
+	if (nIndex < 0 || nIndex >= static_cast<int>(m_Tabs.size()))
+		return;
+
+	SetCurSel(nIndex);
+	if (::IsWindow(m_hWnd))
+		UpdateWindow();
+
+	CMDIChildWnd* pChild = m_Tabs[nIndex].pChild;
+	CMDIFrameWnd* pMDIFrame = static_cast<CMDIFrameWnd*>(AfxGetMainWnd());
+	if (pMDIFrame && pChild && pMDIFrame->MDIGetActive() != pChild) {
+		HWND hMdiClient = pMDIFrame->m_hWndMDIClient;
+		if (hMdiClient)
+			::SendMessage(hMdiClient, WM_SETREDRAW, FALSE, 0);
+
+		pMDIFrame->MDIActivate(pChild);
+
+		if (hMdiClient) {
+			::SendMessage(hMdiClient, WM_SETREDRAW, TRUE, 0);
+			::RedrawWindow(hMdiClient, NULL, NULL,
+			               RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+		}
+	}
+}
+
+void CWindowTabCtrl::CloseTab(int nIndex) {
+	CExplorerXPView* pView = GetView(nIndex);
+	if (pView) {
+		CExplorerXPDoc* pDoc = pView->GetDocument();
+		if (pDoc) {
+			pDoc->OnCloseDocument();
+		}
+	}
+}
+
+void CWindowTabCtrl::OnLButtonDown(UINT nFlags, CPoint point) {
+	if (!m_rcScrollLeft.IsRectEmpty() && m_rcScrollLeft.PtInRect(point)) {
+		int step = ::MulDiv(120, m_nDpi, 96);
+		m_nScrollOffset = (std::max)(0, m_nScrollOffset - step);
+		RecalcLayout();
+		Invalidate(FALSE);
+		return;
+	}
+	if (!m_rcScrollRight.IsRectEmpty() && m_rcScrollRight.PtInRect(point)) {
+		int step = ::MulDiv(120, m_nDpi, 96);
+		int maxScroll = (std::max)(0, m_nTotalTabsWidth - m_rcTabsArea.Width());
+		m_nScrollOffset = (std::min)(maxScroll, m_nScrollOffset + step);
+		RecalcLayout();
+		Invalidate(FALSE);
+		return;
+	}
+
+	bool bOnClose = false;
+	int idx = HitTestTab(point, &bOnClose);
+	if (idx >= 0) {
+		if (bOnClose) {
+			CloseTab(idx);
+		} else {
+			ActivateTab(idx);
+		}
+		return;
+	}
+
+	CWnd::OnLButtonDown(nFlags, point);
+}
+
+void CWindowTabCtrl::OnLButtonDblClk(UINT nFlags, CPoint point) {
+	int idx = HitTestTab(point);
+	if (idx < 0 && m_rcScrollLeft.PtInRect(point) == FALSE &&
+	    m_rcScrollRight.PtInRect(point) == FALSE) {
+		AfxGetMainWnd()->SendMessage(WM_COMMAND, ID_FILE_NEW);
+		return;
+	}
+	CWnd::OnLButtonDblClk(nFlags, point);
+}
+
+void CWindowTabCtrl::OnMButtonDown(UINT nFlags, CPoint point) {
+	int idx = HitTestTab(point);
+	if (idx >= 0) {
+		CloseTab(idx);
+		return;
+	}
+	CWnd::OnMButtonDown(nFlags, point);
+}
+
+void CWindowTabCtrl::OnRButtonDown(UINT nFlags, CPoint point) {
+	int item = HitTestTab(point);
+	CExplorerXPView* pView = (item >= 0) ? GetView(item) : nullptr;
+
+	POINT ptScreen = point;
+	ClientToScreen(&ptScreen);
+
+	CMenu menu;
+	menu.LoadMenu(IDR_TABMENU);
+	CMenu* pPopup = menu.GetSubMenu(0);
+	CWnd* pWnd = AfxGetMainWnd();
+
+	if (pPopup && pWnd) {
+		DWORD result = pPopup->TrackPopupMenu(
+		    TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, ptScreen.x, ptScreen.y, pWnd);
+
+		switch (result) {
+			case 0:
+				break;
+			case ID_FILE_CLOSE:
+				if (pView) {
+					CExplorerXPDoc* pDoc = pView->GetDocument();
+					pDoc->OnCloseDocument();
+					return;
+				}
+				break;
+			case ID_XX_CLOSEOTHERTABS:
+				if (pView) {
+					CExplorerXPDoc* pDoc = pView->GetDocument();
+					pDoc->CanClose(FALSE);
+					pWnd->SendMessage(WM_COMMAND, ID_WINDOWS_CLOSE_ALL);
+					pDoc->CanClose(TRUE);
+				}
+				break;
+			default:
+				pWnd->SendMessage(WM_COMMAND, result);
+				break;
+		}
+	}
+
+	CWnd::OnRButtonDown(nFlags, point);
+}
+
+void CWindowTabCtrl::UpdateToolTip(CPoint pt) {
+	if (!::IsWindow(m_ToolTip.GetSafeHwnd()))
+		return;
+
+	bool bOnClose = false;
+	int idx = HitTestTab(pt, &bOnClose);
+	if (idx == m_nToolTipTab && bOnClose == m_bToolTipClose)
+		return;
+
+	m_nToolTipTab = idx;
+	m_bToolTipClose = bOnClose;
+
+	if (idx >= 0) {
+		CString tip = bOnClose ? _T("Close tab")
+		                       : static_cast<LPCTSTR>(m_Tabs[idx].fullPath);
+		m_ToolTip.UpdateTipText(tip, this);
+	} else {
+		m_ToolTip.UpdateTipText(_T(""), this);
+	}
+}
+
+void CWindowTabCtrl::OnMouseMove(UINT nFlags, CPoint point) {
+	if (!m_bTrackingMouse) {
+		TRACKMOUSEEVENT tme = {};
+		tme.cbSize = sizeof(tme);
+		tme.dwFlags = TME_LEAVE;
+		tme.hwndTrack = m_hWnd;
+		if (::_TrackMouseEvent(&tme)) {
+			m_bTrackingMouse = true;
+		}
+	}
+
+	int newHoverScroll = 0;
+	if (!m_rcScrollLeft.IsRectEmpty() && m_rcScrollLeft.PtInRect(point))
+		newHoverScroll = -1;
+	else if (!m_rcScrollRight.IsRectEmpty() && m_rcScrollRight.PtInRect(point))
+		newHoverScroll = 1;
+
+	bool newHoverClose = false;
+	int newHoverTab = (newHoverScroll == 0) ? HitTestTab(point, &newHoverClose) : -1;
+
+	if (newHoverTab != m_nHoverTab || newHoverClose != m_bHoverClose ||
+	    newHoverScroll != m_nHoverScroll) {
+		m_nHoverTab = newHoverTab;
+		m_bHoverClose = newHoverClose;
+		m_nHoverScroll = newHoverScroll;
+		Invalidate(FALSE);
+	}
+
+	UpdateToolTip(point);
+	CWnd::OnMouseMove(nFlags, point);
+}
+
+LRESULT CWindowTabCtrl::OnMouseLeave(WPARAM /*wParam*/, LPARAM /*lParam*/) {
+	m_bTrackingMouse = false;
+	if (m_nHoverTab != -1 || m_bHoverClose || m_nHoverScroll != 0) {
+		m_nHoverTab = -1;
+		m_bHoverClose = false;
+		m_nHoverScroll = 0;
+		Invalidate(FALSE);
+	}
+	m_nToolTipTab = -1;
+	m_bToolTipClose = false;
+	return 0;
+}
+
+BOOL CWindowTabCtrl::OnMouseWheel(UINT /*nFlags*/, short zDelta, CPoint /*pt*/) {
+	if (m_rcScrollLeft.IsRectEmpty())
+		return FALSE;
+
+	int step = ::MulDiv(80, m_nDpi, 96);
+	int maxScroll = (std::max)(0, m_nTotalTabsWidth - m_rcTabsArea.Width());
+	if (zDelta > 0) {
+		m_nScrollOffset = (std::max)(0, m_nScrollOffset - step);
+	} else {
+		m_nScrollOffset = (std::min)(maxScroll, m_nScrollOffset + step);
+	}
+	RecalcLayout();
+	Invalidate(FALSE);
+	return TRUE;
+}
+
+BOOL CWindowTabCtrl::PreTranslateMessage(MSG* pMsg) {
+	if (::IsWindow(m_ToolTip.GetSafeHwnd())) {
+		m_ToolTip.RelayEvent(pMsg);
+	}
+	return CWnd::PreTranslateMessage(pMsg);
+}
+
+DROPEFFECT CWindowTabCtrl::OnDragEnter(COleDataObject* pDataObject, DWORD dwKeyState,
+                                       CPoint point) {
+	int item = HitTestTab(point);
+	if (item != m_nDropTab) {
+		m_nDropTab = item;
+		Invalidate(FALSE);
+	}
+	if (item < 0)
+		return DROPEFFECT_NONE;
+
+	CExplorerXPView* pView = GetView(item);
+	if (!pView)
+		return DROPEFFECT_NONE;
+
+	m_DropFiles.clear();
+	m_DropFolder.Empty();
+	m_LastDropFolder = pView->GetViewer()->GetTitle();
+
+	if (ReadHDropData(pDataObject, m_DropFiles, m_DropFolder)) {
+		return pView->GetViewer()->CalcDropEffect(m_DropFiles, m_LastDropFolder,
+		                                          m_DropFolder, dwKeyState);
+	}
+	return DROPEFFECT_NONE;
+}
+
+DROPEFFECT CWindowTabCtrl::OnDragOver(COleDataObject* /*pDataObject*/, DWORD dwKeyState,
+                                      CPoint point) {
+	int item = HitTestTab(point);
+	if (item != m_nDropTab) {
+		m_nDropTab = item;
+		Invalidate(FALSE);
+	}
+	if (item < 0)
+		return DROPEFFECT_NONE;
+
+	CExplorerXPView* pView = GetView(item);
+	if (!pView)
+		return DROPEFFECT_NONE;
+
+	m_LastDropFolder = pView->GetViewer()->GetTitle();
+	return pView->GetViewer()->CalcDropEffect(m_DropFiles, m_LastDropFolder,
+	                                          m_DropFolder, dwKeyState);
+}
+
+void CWindowTabCtrl::OnDragLeave() {
+	m_DropFolder.Empty();
+	if (m_nDropTab != -1) {
+		m_nDropTab = -1;
+		Invalidate(FALSE);
+	}
+}
+
+BOOL CWindowTabCtrl::OnDrop(COleDataObject* pDataObject, DROPEFFECT dropEffect,
+                            CPoint point) {
+	int item = HitTestTab(point);
+	if (m_nDropTab != -1) {
+		m_nDropTab = -1;
+		Invalidate(FALSE);
+	}
+	if (item < 0)
+		return FALSE;
+
+	CExplorerXPView* pView = GetView(item);
+	if (!pView)
+		return FALSE;
+
+	m_LastDropFolder = pView->GetViewer()->GetTitle();
+	pView->GetViewer()->OnDrop(pDataObject, dropEffect, m_LastDropFolder);
+	return TRUE;
+}

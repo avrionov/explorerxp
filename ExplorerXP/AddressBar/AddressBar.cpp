@@ -14,6 +14,8 @@
 #include "stdafx.h"
 #include "ExplorerXP.h"
 #include "AddressBar.h"
+#include <uxtheme.h>
+#pragma comment(lib, "uxtheme.lib")
 
 #include "debug_new.h"
 
@@ -49,6 +51,7 @@ BEGIN_MESSAGE_MAP(CAddressBar, CDialogBar)
 //{{AFX_MSG_MAP(CAddressBar)
 ON_MESSAGE(WM_INITDIALOG, OnInitDialog)
 ON_WM_SIZE()
+ON_WM_ERASEBKGND()
 //}}AFX_MSG_MAP
 END_MESSAGE_MAP()
 
@@ -84,6 +87,15 @@ void CAddressBar::OnSize(UINT nType, int cx, int cy) {
 
   pWnd->MoveWindow(1, yPos, width - 2, rcAddr.Height());
   
+}
+
+BOOL CAddressBar::OnEraseBkgnd(CDC* pDC) {
+  CRect rc;
+  GetClientRect(rc);
+  if (SUCCEEDED(::DrawThemeParentBackground(m_hWnd, pDC->GetSafeHdc(), &rc))) {
+    return TRUE;
+  }
+  return CDialogBar::OnEraseBkgnd(pDC);
 }
 
 void CAddressBar::SetFolder(const TCHAR *folder) {

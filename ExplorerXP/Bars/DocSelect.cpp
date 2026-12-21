@@ -36,10 +36,7 @@
 CDocSelector::CDocSelector() {
   m_iNextButtonStart = DS_LEFT_MARGIN;
   m_iSelectedButton = 0;
-  
-  m_TabHeight = GetSystemMetrics(SM_CYMENU) + 4;
-
-  m_nLMargin = m_TabHeight - 4;
+  m_TabHeight = m_ViewTabCtrl.GetIdealHeight();
 }
 
 CDocSelector::~CDocSelector() {}
@@ -54,10 +51,6 @@ ON_WM_TIMER()
 ON_WM_DESTROY()
 ON_WM_LBUTTONDBLCLK()
 //}}AFX_MSG_MAP
-//	ON_MESSAGE(ID_DS_POPUP_BUTTON, OnDSPopup)
-//  ON_NOTIFY(TTN_GETDISPINFO, ID_VIEWTAB, OnToolTip)
-ON_NOTIFY(TTN_NEEDTEXT, 0, OnToolTip)
-ON_COMMAND(ID_CLOSEBTN, OnCloseTab)
 END_MESSAGE_MAP()
 
 void CDocSelector::OnDestroy() {
@@ -77,60 +70,20 @@ void CDocSelector::OnSize(UINT nType, int cx, int cy) {
     return;
 
   CRect rect;
-
-  DWORD dwStyle = m_ViewTabCtrl.GetStyle();
   GetClientRect(rect);
-
-  m_HoverClose.SetWindowPos(&wndTop, rect.Width() - m_TabHeight + 2,
-                            //rect.top + 2, 0, 0, SWP_NOSIZE);
-                            rect.top + 2, m_nLMargin, m_nLMargin, 0);
-
-  if (dwStyle & TCS_BOTTOM)
-    m_ViewTabCtrl.SetWindowPos(&wndTop, 2, rect.top,
-                               rect.Width() - m_TabHeight -4 , m_TabHeight,
-                               SWP_DEFERERASE);
-  else
-    m_ViewTabCtrl.SetWindowPos(&wndTop, 2, 0, rect.Width() - m_TabHeight - 4,
-        m_TabHeight, SWP_DEFERERASE);
+  m_ViewTabCtrl.SetTabsOnBottom((GetBarStyle() & CBRS_ALIGN_BOTTOM) != 0);
+  m_ViewTabCtrl.MoveWindow(0, 0, rect.Width(), rect.Height(), FALSE);
 }
 
 int CDocSelector::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   if (CControlBar::OnCreate(lpCreateStruct) == -1)
     return -1;
 
-  //    m_ViewTabImages.Create(16, 16, ILC_MASK, 5, 5);
-  DWORD dwStyle = TCS_TOOLTIPS | TCS_SINGLELINE | TCS_FOCUSNEVER | 
-                  TCS_FORCELABELLEFT /*| TCS_MULTILINE*/;
-
-  if (!ThemeLibLoaded)
-    dwStyle |= TCS_BUTTONS | TCS_FLATBUTTONS | TCS_HOTTRACK;
-  else
-    dwStyle |= TCS_TABS;
-
-  m_ViewTabCtrl.Create(WS_CHILD | WS_VISIBLE | dwStyle, CRect(0, 0, 0, 0), this,
+  m_ViewTabCtrl.Create(WS_CHILD | WS_VISIBLE, CRect(0, 0, 0, 0), this,
                        ID_VIEWTAB);
+  m_TabHeight = m_ViewTabCtrl.GetIdealHeight();
 
-  CToolTipCtrl *pToolTip = m_ViewTabCtrl.GetToolTips();
-
-  if (pToolTip)
-    pToolTip->ModifyStyle(0, TTS_NOPREFIX);
-
-  m_HoverClose.Create(EMPTYSTR,
-                      WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | BS_PUSHBUTTON,
-                      CRect(0, 0, 0, 0), this, ID_CLOSEBTN);
-  m_HoverClose.LoadBitmap(IDB_HOOVERBMP);
-  m_HoverClose.SetToolTipText(IDS_CLOSETAB);
-  m_HoverClose.EnableWindow(TRUE);
-
-  TabCtrl_SetExtendedStyle(m_ViewTabCtrl.m_hWnd,
-                           TCS_EX_FLATSEPARATORS | TCS_EX_REGISTERDROP);
-
-  //TabCtrl_SetPadding(m_ViewTabCtrl.m_hWnd, 6, 2);
-    
   ModifyStyle(0, WS_CLIPCHILDREN);
-
-  // m_ViewTabCtrl.SetTabStyle (TRUE, TRUE);
-
   return 0;
 }
 
@@ -229,7 +182,6 @@ CString CDocSelector::MakeTabName(const TCHAR *name) {
       cs = cs.Right(gOptions.m_CharLimit);
       cs.Insert(0, _T("..."));
     }
-  cs.Replace(_T("&"), _T("&&"));
   return cs;
 }
 
@@ -247,16 +199,8 @@ void CDocSelector::AddView(const TCHAR *csName, CMDIChildWnd *pView) {
     return;
 
   CString cs = MakeTabName(csName);
-
-  if (m_ViewTabCtrl.GetSafeHwnd()) {
-    TCITEM tci;
-    tci.mask = TCIF_TEXT | TCIF_PARAM | TCIF_IMAGE;
-    tci.pszText = cs.LockBuffer();
-    tci.lParam = reinterpret_cast<LPARAM>(pView);
-    tci.iImage = GetFolderIconEx(csName);
-    m_ViewTabCtrl.InsertItem(m_ViewTabCtrl.GetItemCount(), &tci);
-    cs.UnlockBuffer();
-  }
+  m_ViewTabCtrl.InsertTab(m_ViewTabCtrl.GetItemCount(), cs, CString(csName),
+                          pView, GetFolderIconEx(csName));
 }
 
 void CDocSelector::RemoveView(CMDIChildWnd *pView) {
@@ -266,11 +210,8 @@ void CDocSelector::RemoveView(CMDIChildWnd *pView) {
     return;
 
   for (int nTabs = 0; nTabs < m_ViewTabCtrl.GetItemCount(); nTabs++) {
-    TCITEM tci;
-    tci.mask = TCIF_PARAM;
-    m_ViewTabCtrl.GetItem(nTabs, &tci);
-    if (tci.lParam == reinterpret_cast<LPARAM>(pView)) {
-      m_ViewTabCtrl.DeleteItem(nTabs);
+    if (m_ViewTabCtrl.GetMDIChild(nTabs) == pView) {
+      m_ViewTabCtrl.DeleteTab(nTabs);
       break;
     }
   }
@@ -281,13 +222,9 @@ void CDocSelector::UpdateTabs() {
     CString szLabel;
     GetTabInfo(nTabs, szLabel);
     CString csName = MakeTabName(szLabel);
-    TCITEM tci;
-    tci.mask = TCIF_TEXT;
-    tci.pszText = csName.LockBuffer();
-    m_ViewTabCtrl.SetItem(nTabs, &tci);
-    csName.UnlockBuffer();
+    m_ViewTabCtrl.SetTabText(nTabs, csName, szLabel);
   }
-  m_ViewTabCtrl.Invalidate();
+  m_ViewTabCtrl.Invalidate(FALSE);
 }
 
 void CDocSelector::SetViewName(const TCHAR *cs, CMDIChildWnd *pView) {
@@ -298,15 +235,8 @@ void CDocSelector::SetViewName(const TCHAR *cs, CMDIChildWnd *pView) {
 
   CString csName = MakeTabName(cs);
   for (int nTabs = 0; nTabs < m_ViewTabCtrl.GetItemCount(); nTabs++) {
-    TCITEM tci;
-    tci.mask = TCIF_PARAM;
-    m_ViewTabCtrl.GetItem(nTabs, &tci);
-    if (tci.lParam == reinterpret_cast<LPARAM>(pView)) {
-      tci.mask = TCIF_TEXT;
-      tci.pszText = csName.LockBuffer();
-      m_ViewTabCtrl.SetItem(nTabs, &tci);
-      csName.UnlockBuffer();
-      m_ViewTabCtrl.Invalidate();
+    if (m_ViewTabCtrl.GetMDIChild(nTabs) == pView) {
+      m_ViewTabCtrl.SetTabText(nTabs, csName, CString(cs));
       break;
     }
   }
@@ -363,43 +293,13 @@ void CDocSelector::GetTabs(CStringAr &tabs) {
   }
 }
 
-void CDocSelector::reDraw() { m_ViewTabCtrl.Invalidate(); }
-
-void CDocSelector::OnToolTip(NMHDR *pNMHDR, LRESULT *pResult) {
-  *pResult = 0;
-  TCHITTESTINFO hti;
-  TOOLTIPTEXT *pTTT = reinterpret_cast<TOOLTIPTEXT *>(pNMHDR);
-  //	UINT nID = pNMHDR->idFrom;
-
-  hti.pt = CPoint(GetMessagePos());
-  m_ViewTabCtrl.ScreenToClient(&hti.pt);
-  int nTab = m_ViewTabCtrl.HitTest(&hti);
-
-  if (nTab >= 0) {
-    CString szLabel;
-    GetTabInfo(nTab, szLabel);
-    static TCHAR pszText[_SPLIT_MAX_PATH];
-    wcsncpy(pszText, (LPCTSTR)szLabel, _SPLIT_MAX_PATH - 1);
-    pTTT->lpszText = pszText;
+void CDocSelector::reDraw() {
+  if (m_ViewTabCtrl.GetSafeHwnd()) {
+    m_ViewTabCtrl.SetTabsOnBottom((GetBarStyle() & CBRS_ALIGN_BOTTOM) != 0);
+    m_ViewTabCtrl.Invalidate(FALSE);
   }
 }
 
 void CDocSelector::OnLButtonDblClk(UINT nFlags, CPoint pt) {
-  // OpenFolder(NULL);
   AfxGetMainWnd()->SendMessage(WM_COMMAND, ID_FILE_NEW);
-}
-
-void CDocSelector::OnCloseTab() {
-  int iTab = m_ViewTabCtrl.GetCurSel();
-
-  if (iTab == -1)
-    return;
-
-  CExplorerXPView *pView = m_ViewTabCtrl.GetView(iTab);
-
-  if (pView) {
-    CExplorerXPDoc *pDoc = pView->GetDocument();
-    pDoc->OnCloseDocument();
-    return;
-  }
 }

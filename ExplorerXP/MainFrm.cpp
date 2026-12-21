@@ -361,7 +361,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 		CClientDC dc(this);
 		int dpi = dc.GetDeviceCaps(LOGPIXELSX);
 		CSize szSearchDefault(::MulDiv(520, dpi, 96), ::MulDiv(360, dpi, 96));
-		if (!m_SearchBar.Create(_T("Search"), this, szSearchDefault, TRUE, 129))
+		if (!m_SearchBar.Create(_T("Search"), this, szSearchDefault, FALSE, 129))
 		{
 			TRACE0("Failed to create Search bar\n");
 			return -1;

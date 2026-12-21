@@ -68,7 +68,8 @@ CString FormatCountWithCommas(size_t value) {
 enum {
   ID_SEARCH_CTX_OPEN_FOLDER = MAX_ID + 101,
   ID_SEARCH_CTX_COPY_TO_ACTIVE = MAX_ID + 102,
-  ID_SEARCH_CTX_MOVE_TO_ACTIVE = MAX_ID + 103
+  ID_SEARCH_CTX_MOVE_TO_ACTIVE = MAX_ID + 103,
+  ID_SEARCH_CTX_RESCAN = MAX_ID + 104
 };
 
 } // namespace
@@ -155,7 +156,6 @@ BEGIN_MESSAGE_MAP(CSearchPanel, CWnd)
   ON_EN_CHANGE(IDC_SEARCH_EDIT, OnEnChangeSearch)
   ON_BN_CLICKED(IDC_SEARCH_CLEAR, OnClearSearch)
   ON_CBN_SELCHANGE(IDC_SEARCH_CATEGORY, OnCategoryChanged)
-  ON_BN_CLICKED(IDC_SEARCH_RESCAN, OnRescan)
   ON_MESSAGE(WM_SEARCH_SCAN_DONE, OnScanDone)
   ON_MESSAGE(WM_SEARCH_INDEX_UPDATED, OnIndexUpdated)
   ON_NOTIFY(LVN_GETDISPINFO, IDC_SEARCH_LIST, OnGetDispInfo)
@@ -214,11 +214,6 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   m_CategoryCombo.AddString(_T("Pictures"));
   m_CategoryCombo.SetCurSel(0);
 
-  m_RescanBtn.Create(L"\u21BB",
-                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_FLAT,
-                     CRect(0, 0, 0, 0), this, IDC_SEARCH_RESCAN);
-  m_RescanBtn.SetFont(&m_Font);
-
   m_List.CreateEx(0,
                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT |
                       LVS_OWNERDATA | LVS_SHOWSELALWAYS,
@@ -245,8 +240,8 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
 
   if (m_ToolTip.Create(this)) {
     m_ToolTip.AddTool(&m_ClearBtn, _T("Clear search"));
-    m_ToolTip.AddTool(&m_RescanBtn, _T("Rescan NTFS drives"));
     m_ToolTip.AddTool(&m_CategoryCombo, _T("Filter by file category"));
+    m_ToolTip.AddTool(&m_Status, _T("Press F5 to rescan NTFS drives"));
     m_ToolTip.Activate(TRUE);
   }
 
@@ -294,30 +289,35 @@ void CSearchPanel::LayoutControls(int cx, int cy) {
   TEXTMETRIC tm = {0};
   dc.GetTextMetrics(&tm);
   CSize szCombo = dc.GetTextExtent(_T("Compressed"));
+  CString statusText;
+  if (::IsWindow(m_Status.GetSafeHwnd())) {
+    m_Status.GetWindowText(statusText);
+  }
+  CSize szStatus = dc.GetTextExtent(
+      statusText.IsEmpty() ? _T("0 matches") : static_cast<LPCTSTR>(statusText));
   if (pOldFont)
     dc.SelectObject(pOldFont);
 
   const int dpi = dc.GetDeviceCaps(LOGPIXELSX);
-  const int margin = ::MulDiv(6, dpi, 96);
+  const int margin = ::MulDiv(4, dpi, 96);
+  const int rightMargin = ::MulDiv(8, dpi, 96);
   const int spacing = ::MulDiv(4, dpi, 96);
-  const int padX = ::MulDiv(10, dpi, 96);
-  const int padY = ::MulDiv(6, dpi, 96);
+  const int padX = ::MulDiv(8, dpi, 96);
+  const int padY = ::MulDiv(5, dpi, 96);
 
   const int textH = tm.tmHeight + tm.tmExternalLeading;
   const int rowH = textH + padY + ::GetSystemMetrics(SM_CYEDGE) * 2;
-  const int btnW = rowH;
+  const int clearW = (std::max)(rowH, static_cast<int>(tm.tmAveCharWidth * 3));
   const int comboW = static_cast<int>(szCombo.cx) + padX * 2 +
                      ::GetSystemMetrics(SM_CXVSCROLL);
+  const int maxStatusW = (std::max)(0, cx * 2 / 5);
+  const int statusW = (std::min)(
+      maxStatusW, static_cast<int>((szStatus.cx + padX) * 1.4));
 
-  // Row 1: Full-width search box + compact flat clear button
-  int editW = (std::max)(40, cx - margin * 2 - btnW - spacing);
-  m_SearchEdit.MoveWindow(margin, margin, editW, rowH);
-  m_ClearBtn.MoveWindow(margin + editW + spacing, margin, btnW, rowH);
-
-  // Row 2: Category dropdown + compact Rescan icon button + muted right-aligned status
-  int row2Y = margin + rowH + spacing;
+  // Single compact toolbar row:
+  // [ Everything v ] [ query ...  x ] [ 2,406 matches ]
   int x = margin;
-  m_CategoryCombo.MoveWindow(x, row2Y, comboW, rowH + textH * 10);
+  m_CategoryCombo.MoveWindow(x, margin, comboW, rowH + textH * 10);
   {
     CRect rcCombo;
     m_CategoryCombo.GetWindowRect(&rcCombo);
@@ -330,14 +330,20 @@ void CSearchPanel::LayoutControls(int cx, int cy) {
     }
   }
   x += comboW + spacing;
-  m_RescanBtn.MoveWindow(x, row2Y, btnW, rowH);
-  x += btnW + spacing * 2;
 
-  int statusW = (std::max)(0, cx - margin - x);
-  m_Status.MoveWindow(x, row2Y, statusW, rowH);
+  int editW = (std::max)(
+      40, cx - rightMargin - x - clearW - spacing - statusW - 1);
+  m_SearchEdit.MoveWindow(x, margin, editW, rowH);
+  x += editW + 1;
 
-  // Results list extends cleanly all the way to the bottom edge
-  int listTop = row2Y + rowH + margin;
+  m_ClearBtn.MoveWindow(x, margin, clearW, rowH);
+  x += clearW + spacing;
+
+  int actualStatusW = (std::max)(0, cx - rightMargin - x);
+  m_Status.MoveWindow(x, margin, actualStatusW, rowH);
+
+  // Results list directly below the single toolbar row
+  int listTop = margin + rowH + margin;
   int listH = (std::max)(0, cy - listTop - margin);
   m_List.MoveWindow(margin, listTop, (std::max)(0, cx - margin * 2), listH);
 }
@@ -413,10 +419,7 @@ void CSearchPanel::StartScan() {
   if (::IsWindow(m_List.GetSafeHwnd())) {
     m_List.SetItemCountEx(0, LVSICF_NOSCROLL);
   }
-  if (::IsWindow(m_RescanBtn.GetSafeHwnd())) {
-    m_RescanBtn.EnableWindow(FALSE);
-  }
-  UpdateStatus(_T("Indexing NTFS drives..."));
+  UpdateStatus(_T("Indexing..."));
 
   HWND hWnd = GetSafeHwnd();
   auto alive = m_pAlive;
@@ -456,14 +459,9 @@ LRESULT CSearchPanel::OnScanDone(WPARAM /*wParam*/, LPARAM lParam) {
     m_ScanSpan = pResult->second;
   }
 
-  if (::IsWindow(m_RescanBtn.GetSafeHwnd())) {
-    m_RescanBtn.EnableWindow(TRUE);
-  }
-
   if (!m_pCollector || (m_pCollector->getCount() == 0 &&
                         m_pCollector->getFailedDriveCount() > 0)) {
-    UpdateStatus(
-        _T("No drives indexed — run ExplorerXP as Administrator for MFT search"));
+    UpdateStatus(_T("Admin required"));
     return 0;
   }
 
@@ -479,9 +477,8 @@ LRESULT CSearchPanel::OnScanDone(WPARAM /*wParam*/, LPARAM lParam) {
   } else {
     CString msg;
     msg.Format(
-        _T("Indexed %s items in %ss"),
-        static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())),
-        static_cast<LPCTSTR>(m_ScanSpan));
+        _T("%s indexed"),
+        static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())));
     UpdateStatus(msg);
   }
 
@@ -543,10 +540,6 @@ SearchCategory CSearchPanel::GetSelectedCategory() const {
   return static_cast<SearchCategory>(sel);
 }
 
-void CSearchPanel::OnRescan() {
-  StartScan();
-}
-
 void CSearchPanel::RunSearch(bool bShowWaitCursor) {
   if (!m_bHasScanned) {
     if (!m_bScanning) {
@@ -576,12 +569,11 @@ void CSearchPanel::RunSearch(bool bShowWaitCursor) {
     m_Matches.clear();
     m_List.SetItemCountEx(0, LVSICF_NOSCROLL);
     if (m_pCollector->getCount() == 0 && m_pCollector->getFailedDriveCount() > 0) {
-      UpdateStatus(_T("No drives indexed — run ExplorerXP as Administrator for MFT search"));
+      UpdateStatus(_T("Admin required"));
     } else if (m_bHasScanned) {
       CString msg;
-      msg.Format(_T("Indexed %s items in %ss"),
-                 static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())),
-                 static_cast<LPCTSTR>(m_ScanSpan));
+      msg.Format(_T("%s indexed"),
+                 static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())));
       UpdateStatus(msg);
     }
     return;
@@ -591,25 +583,17 @@ void CSearchPanel::RunSearch(bool bShowWaitCursor) {
   if (bShowWaitCursor) {
     pWait = std::make_unique<CWaitCursor>();
   }
-  auto t0 = std::chrono::steady_clock::now();
   m_pCollector->match_string(query, m_Matches, category);
   if (m_nSortCol != 0 || !m_bSortAsc) {
     SortMatches();
   }
-  auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count();
-  CString span;
-  span.Format(_T("%.3f"), elapsedMs / 1000.0);
 
   m_List.SetItemCountEx(static_cast<int>(m_Matches.size()), LVSICF_NOSCROLL);
   m_List.Invalidate();
 
   CString msg;
-  msg.Format(_T("%s matches in %ss (of %s indexed)"),
-             static_cast<LPCTSTR>(FormatCountWithCommas(m_Matches.size())),
-             static_cast<LPCTSTR>(span),
-             static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())));
+  msg.Format(m_Matches.size() == 1 ? _T("%s match") : _T("%s matches"),
+             static_cast<LPCTSTR>(FormatCountWithCommas(m_Matches.size())));
   UpdateStatus(msg);
 }
 
@@ -657,7 +641,15 @@ void CSearchPanel::SortMatches() {
 
 void CSearchPanel::UpdateStatus(const CString& text) {
   if (::IsWindow(m_Status.GetSafeHwnd())) {
-    m_Status.SetWindowText(text);
+    CString current;
+    m_Status.GetWindowText(current);
+    if (current != text) {
+      m_Status.SetWindowText(text);
+      CRect rc;
+      GetClientRect(rc);
+      LayoutControls(rc.Width(), rc.Height());
+      m_Status.Invalidate();
+    }
   }
 }
 
@@ -995,15 +987,26 @@ void CSearchPanel::TransferToActiveFolder(UINT wFunc) {
 
 void CSearchPanel::OnRClickList(NMHDR* pNMHDR, LRESULT* pResult) {
   LPNMITEMACTIVATE pAct = reinterpret_cast<LPNMITEMACTIVATE>(pNMHDR);
+  CPoint pt;
+  ::GetCursorPos(&pt);
   if (pAct->iItem >= 0) {
     if (!(m_List.GetItemState(pAct->iItem, LVIS_SELECTED) & LVIS_SELECTED)) {
       m_List.SetItemState(-1, 0, LVIS_SELECTED);
       m_List.SetItemState(pAct->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                           LVIS_SELECTED | LVIS_FOCUSED);
     }
-    CPoint pt;
-    ::GetCursorPos(&pt);
     ShowItemContextMenu(pt);
+  } else {
+    CMenu menu;
+    if (menu.CreatePopupMenu()) {
+      menu.AppendMenu(MF_STRING, ID_SEARCH_CTX_RESCAN,
+                      _T("Rescan NTFS Drives\tF5"));
+      UINT cmd = menu.TrackPopupMenu(TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                     pt.x, pt.y, this);
+      if (cmd == ID_SEARCH_CTX_RESCAN) {
+        StartScan();
+      }
+    }
   }
   *pResult = 0;
 }
@@ -1111,6 +1114,10 @@ void CSearchPanel::ShowItemContextMenu(CPoint screenPt) {
                         _T("Move to Active Folder"));
     }
 
+    pMenu->InsertMenu(insertPos++, MF_BYPOSITION | MF_STRING,
+                      ID_SEARCH_CTX_RESCAN,
+                      _T("Rescan NTFS Drives\tF5"));
+
     if (insertPos > 0) {
       pMenu->InsertMenu(insertPos, MF_BYPOSITION | MF_SEPARATOR);
     }
@@ -1123,6 +1130,8 @@ void CSearchPanel::ShowItemContextMenu(CPoint screenPt) {
     TransferToActiveFolder(FO_COPY);
   } else if (idCmd == ID_SEARCH_CTX_MOVE_TO_ACTIVE) {
     TransferToActiveFolder(FO_MOVE);
+  } else if (idCmd == ID_SEARCH_CTX_RESCAN) {
+    StartScan();
   }
 }
 
@@ -1132,6 +1141,11 @@ BOOL CSearchPanel::PreTranslateMessage(MSG* pMsg) {
   }
 
   if (pMsg->message == WM_KEYDOWN) {
+    if (pMsg->wParam == VK_F5) {
+      StartScan();
+      return TRUE;
+    }
+
     HWND hFocus = ::GetFocus();
     if (hFocus == m_SearchEdit.GetSafeHwnd()) {
       if (pMsg->wParam == VK_ESCAPE) {

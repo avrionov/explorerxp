@@ -51,6 +51,7 @@ protected:
 	//{{AFX_MSG(CPatternMatchBar)
 	afx_msg LRESULT OnInitDialog(WPARAM, LPARAM);
 	afx_msg void OnSize(UINT nType, int cx, int cy);
+	afx_msg BOOL OnEraseBkgnd(CDC* pDC);
 	afx_msg void OnChangePattern();
 	afx_msg void OnClearPattern();
 	//}}AFX_MSG

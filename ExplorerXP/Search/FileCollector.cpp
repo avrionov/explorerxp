@@ -241,8 +241,15 @@ void CFileCollector::ProcessMftRun(
             FILE_NAME_ATTRIBUTE *pFn = reinterpret_cast<FILE_NAME_ATTRIBUTE *>(
                 &pRecordBytes[dwAttrOffset + pResAttr->ValueOffset]);
 
-            // Ignore DOS 8.3 namespace (0x02) if long name was already captured
-            if (pFn->FileNameType != 0x02 || info.name.empty()) {
+            // Always skip DOS-only 8.3 alias (0x02); NTFS always has a matching
+            // Win32 (0x01) or Win32+DOS (0x03) attribute (possibly in an
+            // extension MFT record for large/fragmented files).
+            if (pFn->FileNameType == 0x02) {
+              if (fnFileSize == 0)
+                fnFileSize = pFn->RealSize;
+              if (fnLastWriteTime == 0)
+                fnLastWriteTime = pFn->LastModificationTime;
+            } else {
               info.name.assign(pFn->FileName, pFn->FileNameLength);
               info.parentFileId = GetMftRecordIndex(pFn->ParentDirectory);
               info.attributes = pFn->Flags;
@@ -257,11 +264,6 @@ void CFileCollector::ProcessMftRun(
               hasFileName = true;
               fnFileSize = pFn->RealSize;
               fnLastWriteTime = pFn->LastModificationTime;
-            } else {
-              if (fnFileSize == 0)
-                fnFileSize = pFn->RealSize;
-              if (fnLastWriteTime == 0)
-                fnLastWriteTime = pFn->LastModificationTime;
             }
           } else if (pAttrHeader->AttributeType == 0x80) {
             // Only unnamed stream ($DATA) represents the main file content

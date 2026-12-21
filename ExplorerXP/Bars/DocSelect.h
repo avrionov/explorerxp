@@ -18,7 +18,6 @@
 #include "menubutton.h"
 #include "WindowTabCtrl.h"
 #include "globals.h"
-#include "HoverButton.h"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -75,18 +74,13 @@ protected:
 	afx_msg void OnPaint();
 		afx_msg void OnDestroy();
 	afx_msg void OnLButtonDblClk (UINT nFlags, CPoint pt);
-	afx_msg void OnCloseTab();
 	//}}AFX_MSG
-	//afx_msg LRESULT OnDSPopup( WPARAM, LPARAM );	
 	DECLARE_MESSAGE_MAP()
-	afx_msg void OnToolTip (NMHDR *pNotifyStruct, LRESULT* pResult); 
 
 	int					m_iNextButtonStart;
 	int					m_iButtonWidth;
 	int					m_iSelectedButton;
     CWindowTabCtrl      m_ViewTabCtrl;
-	CHoverButton		m_HoverClose;
-    int                 m_nLMargin;
 	int					m_TabHeight;
     
 	virtual CSize CalcFixedLayout(BOOL bStretch, BOOL bHorz);

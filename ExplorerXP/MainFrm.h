@@ -83,7 +83,7 @@ public:  // control bar embedded members
 	baseCMyBar	m_FolderBar; // instant bar
 	baseCMyBar	m_Favorities; //
 	baseCMyBar  m_ShellBar;
-	baseCMyBar  m_SearchBar;
+	CSizingControlBar m_SearchBar;
 	CSearchPanel m_SearchPanel;
 //	CShellTree  m_ShellTree;
 

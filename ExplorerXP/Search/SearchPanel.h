@@ -67,7 +67,6 @@ class CSearchPanel : public CWnd {
   enum {
     IDC_SEARCH_EDIT = 4101,
     IDC_SEARCH_CLEAR = 4102,
-    IDC_SEARCH_RESCAN = 4103,
     IDC_SEARCH_LIST = 4104,
     IDC_SEARCH_STATUS = 4105,
     IDC_SEARCH_CATEGORY = 4106,
@@ -79,7 +78,6 @@ class CSearchPanel : public CWnd {
   CEdit m_SearchEdit;
   CButton m_ClearBtn;
   CComboBox m_CategoryCombo;
-  CButton m_RescanBtn;
   CListCtrl m_List;
   CStatic m_Status;
   CToolTipCtrl m_ToolTip;
@@ -132,7 +130,6 @@ class CSearchPanel : public CWnd {
   afx_msg void OnEnChangeSearch();
   afx_msg void OnClearSearch();
   afx_msg void OnCategoryChanged();
-  afx_msg void OnRescan();
   afx_msg void OnTimer(UINT_PTR nIDEvent);
   afx_msg LRESULT OnScanDone(WPARAM wParam, LPARAM lParam);
   afx_msg LRESULT OnIndexUpdated(WPARAM wParam, LPARAM lParam);

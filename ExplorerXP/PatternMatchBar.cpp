@@ -15,6 +15,8 @@
 #include "PatternMatchBar.h"
 #include "globals.h"
 #include "ExplorerXPView.h"
+#include <uxtheme.h>
+#pragma comment(lib, "uxtheme.lib")
 
 
 CPatternMatchBar::CPatternMatchBar(CWnd* pParent /*=NULL*/)
@@ -57,6 +59,7 @@ BEGIN_MESSAGE_MAP(CPatternMatchBar, CDialogBar)
     //{{AFX_MSG_MAP(CPatternMatchBar)
     ON_MESSAGE(WM_INITDIALOG, OnInitDialog)
     ON_WM_SIZE()
+    ON_WM_ERASEBKGND()
     ON_EN_CHANGE(IDC_PATTERN, OnChangePattern)
     ON_BN_CLICKED(IDC_PATTERN_CLEAR, OnClearPattern)
     //}}AFX_MSG_MAP
@@ -101,6 +104,15 @@ void CPatternMatchBar::OnSize(UINT nType, int cx, int cy) {
     if (pClearBtn) {
         pClearBtn->MoveWindow(4 + width + spacing, yPos, btnWidth, rcAddr.Height());
     }
+}
+
+BOOL CPatternMatchBar::OnEraseBkgnd(CDC* pDC) {
+    CRect rc;
+    GetClientRect(rc);
+    if (SUCCEEDED(::DrawThemeParentBackground(m_hWnd, pDC->GetSafeHdc(), &rc))) {
+        return TRUE;
+    }
+    return CDialogBar::OnEraseBkgnd(pDC);
 }
 
 void CPatternMatchBar::OnClearPattern() {
