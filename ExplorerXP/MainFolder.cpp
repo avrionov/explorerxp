@@ -199,7 +199,10 @@ DROPEFFECT CMainFolder::OnDragEnter(COleDataObject* pDataObject, DWORD dwKeyStat
 		SureBackSlash (m_LastDropFolder);
 	}	
 	
-	if (ReadHDropData (pDataObject, m_DropFiles, m_DropFolder))
+	m_bDragDataAcceptable = false;
+
+	if (ReadHDropData (pDataObject, m_DropFiles, m_DropFolder) ||
+		HasVirtualFileData (pDataObject))
 	{
 		m_bDragDataAcceptable = true;		
 		if (m_hLastDropItem != NULL)
@@ -305,11 +308,16 @@ BOOL CMainFolder::OnDrop(COleDataObject* pDataObject, DROPEFFECT dropEffect, CPo
 
 	SelectDropTarget (NULL);
 
-	SetItemBold (m_hLastDropItem, FALSE);
+	if (m_hLastDropItem)
+		SetItemBold (m_hLastDropItem, FALSE);
 	dest_folder = m_LastDropFolder;
 	
 	if (!ReadHDropData (pDataObject, ar, source_folder))
+	{
+		if (HasVirtualFileData (pDataObject))
+			return DropVirtualFiles (pDataObject, dest_folder) ? TRUE : FALSE;
 		return false;
+	}
 
 	UINT file_oper = FO_COPY;
 

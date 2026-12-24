@@ -90,6 +90,7 @@ protected:
 	CString m_LastDropFolder;
 	CString m_DropFolder;
 	CSelRowArray m_DropFiles;
+	bool m_bDragDataAcceptable = false;
 
 	void InitFonts();
 	void RecalcLayout();

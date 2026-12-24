@@ -42,6 +42,9 @@ UINT CF_PERFORMEDDROPEFFECT;
 UINT CF_PREFERREDDROPEFFECT;
 UINT CF_LOGICALPERFORMEDDROPEFFECT;
 UINT CF_FILENAME;
+UINT CF_FILEDESCRIPTORW;
+UINT CF_FILEDESCRIPTORA;
+UINT CF_FILECONTENTS;
 
 const TCHAR *CONST_MYCOMPUTER = _T("My Computer");
 const TCHAR *CONST_RECYCLEBIN = _T("Recycle Bin");
@@ -195,6 +198,9 @@ void RegisterShellClipboardFormats() {
   CF_LOGICALPERFORMEDDROPEFFECT =
       RegisterClipboardFormat(CFSTR_LOGICALPERFORMEDDROPEFFECT);
   CF_FILENAME = RegisterClipboardFormat(CFSTR_FILENAME);
+  CF_FILEDESCRIPTORW = RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW);
+  CF_FILEDESCRIPTORA = RegisterClipboardFormat(CFSTR_FILEDESCRIPTORA);
+  CF_FILECONTENTS = RegisterClipboardFormat(CFSTR_FILECONTENTS);
 }
 
 bool ReadDropEffect(COleDataObject *pObject, DROPEFFECT &dropEffect) {
@@ -207,72 +213,366 @@ bool ReadDropEffect(COleDataObject *pObject, DROPEFFECT &dropEffect) {
       if (lpGlobalDropEffect)
         dropEffect = (DROPEFFECT) * lpGlobalDropEffect;
       GlobalUnlock(hGlobalDropEffect);
+      GlobalFree(hGlobalDropEffect);
       return true;
     }
   }
   return false;
 }
 
-//#define ID_COPY                         32781
-//#define ID_DELETE                       32782
-//#define ID_UNDO                         32783
-//#define ID_MOVE                         32784
-//#define ID_PASTE                        32790
-//#define ID_EDIT_SELECTALL               32791
-//#define ID_EDIT_INVERTSELECTION         32792
-//#define ID_CUT                          32793
-//#define ID_RENAME                       32814
-
 bool ReadHDropData(COleDataObject *pObject, CSelRowArray &ar,
                    CString &source_folder) {
-  HGLOBAL hg;
-  HDROP hdrop;
-  UINT uNumFiles;
-  TCHAR szNextFile[MAX_PATH];
-  CString csTemp;
-
-  TCHAR drive[_MAX_DRIVE];
-  TCHAR dir[_MAX_DIR];
-  TCHAR fname[_MAX_FNAME];
-  TCHAR ext[_MAX_EXT];
-
   source_folder.Empty();
 
-  // Get the HDROP data from the data object.
+  if (!pObject)
+    return false;
 
-  hg = pObject->GetGlobalData(CF_HDROP);
-
+  HGLOBAL hg = pObject->GetGlobalData(CF_HDROP);
   if (NULL == hg)
     return false;
 
-  hdrop = (HDROP)GlobalLock(hg);
-
-  if (NULL == hdrop)
+  HDROP hdrop = (HDROP)GlobalLock(hg);
+  if (NULL == hdrop) {
+    GlobalFree(hg);
     return false;
+  }
 
-  uNumFiles = DragQueryFile(hdrop, 0xFFFFFFFF, NULL, 0);
+  UINT uNumFiles = DragQueryFile(hdrop, 0xFFFFFFFF, NULL, 0);
 
   TRACE("Drag NumFiles %d", uNumFiles);
 
   for (UINT uFile = 0; uFile < uNumFiles; uFile++) {
-    if (DragQueryFile(hdrop, uFile, szNextFile, MAX_PATH) > 0) {
-      // TRACE (_T("Cut File --> %s\n"), szNextFile);
-      _tsplitpath(szNextFile, drive, dir, fname, ext);
+    UINT nLen = DragQueryFile(hdrop, uFile, NULL, 0);
+    if (nLen == 0)
+      continue;
 
+    CString csTemp;
+    LPTSTR pBuf = csTemp.GetBuffer(nLen + 1);
+    UINT nCopied = DragQueryFile(hdrop, uFile, pBuf, nLen + 1);
+    csTemp.ReleaseBuffer(nCopied);
+
+    if (nCopied > 0) {
       if (source_folder.IsEmpty()) {
-        source_folder = drive;
-        source_folder += dir;
-        SureBackSlash(source_folder);
+        int slashPos = csTemp.ReverseFind(_T('\\'));
+        if (slashPos >= 0) {
+          source_folder = csTemp.Left(slashPos + 1);
+          SureBackSlash(source_folder);
+        }
       }
 
-      csTemp = szNextFile;
-
-      // csTemp.MakeLower ();
       ar.push_back(CSelectRow(csTemp, _T("xoxo"), 1));
     }
   }
 
+  GlobalUnlock(hg);
+  GlobalFree(hg);
+
   return true;
+}
+
+bool HasVirtualFileData(COleDataObject *pObject) {
+  if (!pObject)
+    return false;
+
+  if (CF_FILEDESCRIPTORW &&
+      pObject->IsDataAvailable(static_cast<CLIPFORMAT>(CF_FILEDESCRIPTORW)))
+    return true;
+
+  if (CF_FILEDESCRIPTORA &&
+      pObject->IsDataAvailable(static_cast<CLIPFORMAT>(CF_FILEDESCRIPTORA)))
+    return true;
+
+  return false;
+}
+
+static CString SanitizeVirtualRelativePath(const CString &rawPath) {
+  CString input = rawPath;
+  input.Replace(_T('/'), _T('\\'));
+
+  CString result;
+  int start = 0;
+  while (start < input.GetLength()) {
+    int slash = input.Find(_T('\\'), start);
+    CString segment =
+        (slash < 0) ? input.Mid(start) : input.Mid(start, slash - start);
+    start = (slash < 0) ? input.GetLength() : slash + 1;
+
+    segment.Trim();
+    if (segment.IsEmpty() || segment == _T(".") || segment == _T(".."))
+      continue;
+
+    // Replace characters illegal in Windows filenames
+    for (int i = 0; i < segment.GetLength(); ++i) {
+      TCHAR ch = segment[i];
+      if (ch < 32 || ch == _T(':') || ch == _T('*') || ch == _T('?') ||
+          ch == _T('"') || ch == _T('<') || ch == _T('>') || ch == _T('|')) {
+        segment.SetAt(i, _T('_'));
+      }
+    }
+    segment.TrimRight(_T(". "));
+    if (segment.IsEmpty())
+      segment = _T("_");
+
+    if (!result.IsEmpty())
+      result += _T('\\');
+    result += segment;
+  }
+  return result;
+}
+
+static CString MakeUniqueFilePath(const CString &desiredPath) {
+  if (::GetFileAttributes(desiredPath) == INVALID_FILE_ATTRIBUTES)
+    return desiredPath;
+
+  int slashPos = desiredPath.ReverseFind(_T('\\'));
+  CString dir = (slashPos >= 0) ? desiredPath.Left(slashPos + 1) : CString();
+  CString fileName = (slashPos >= 0) ? desiredPath.Mid(slashPos + 1) : desiredPath;
+
+  int dotPos = fileName.ReverseFind(_T('.'));
+  CString stem = (dotPos > 0) ? fileName.Left(dotPos) : fileName;
+  CString ext = (dotPos > 0) ? fileName.Mid(dotPos) : CString();
+
+  for (int i = 1; i < 10000; ++i) {
+    CString candidate;
+    candidate.Format(_T("%s%s (%d)%s"), (LPCTSTR)dir, (LPCTSTR)stem, i,
+                     (LPCTSTR)ext);
+    if (::GetFileAttributes(candidate) == INVALID_FILE_ATTRIBUTES)
+      return candidate;
+  }
+  return desiredPath;
+}
+
+static bool WriteStreamToFile(IStream *pStream, HANDLE hFile) {
+  if (!pStream || hFile == INVALID_HANDLE_VALUE)
+    return false;
+
+  LARGE_INTEGER liZero = {};
+  pStream->Seek(liZero, STREAM_SEEK_SET, NULL);
+
+  BYTE buffer[65536];
+  for (;;) {
+    ULONG cbRead = 0;
+    HRESULT hr = pStream->Read(buffer, sizeof(buffer), &cbRead);
+    if (FAILED(hr))
+      return false;
+    if (cbRead == 0)
+      break;
+
+    DWORD cbWritten = 0;
+    if (!::WriteFile(hFile, buffer, cbRead, &cbWritten, NULL) ||
+        cbWritten != cbRead) {
+      return false;
+    }
+    if (hr == S_FALSE)
+      break;
+  }
+  return true;
+}
+
+bool DropVirtualFiles(COleDataObject *pObject, const TCHAR *destFolder) {
+  if (!pObject || !destFolder || !destFolder[0])
+    return false;
+
+  CString baseDir = destFolder;
+  SureBackSlash(baseDir);
+  if (!IsDirectory(baseDir))
+    return false;
+
+  IDataObject *pDataObj = pObject->GetIDataObject(FALSE);
+  if (!pDataObj)
+    return false;
+
+  bool isWide = false;
+  STGMEDIUM stgDesc = {};
+  FORMATETC feDesc = {};
+  feDesc.dwAspect = DVASPECT_CONTENT;
+  feDesc.lindex = -1;
+  feDesc.tymed = TYMED_HGLOBAL;
+
+  if (CF_FILEDESCRIPTORW) {
+    feDesc.cfFormat = static_cast<CLIPFORMAT>(CF_FILEDESCRIPTORW);
+    if (SUCCEEDED(pDataObj->GetData(&feDesc, &stgDesc))) {
+      isWide = true;
+    }
+  }
+  if (!isWide && CF_FILEDESCRIPTORA) {
+    feDesc.cfFormat = static_cast<CLIPFORMAT>(CF_FILEDESCRIPTORA);
+    if (FAILED(pDataObj->GetData(&feDesc, &stgDesc))) {
+      return false;
+    }
+  } else if (!isWide) {
+    return false;
+  }
+
+  void *pLockedDesc = ::GlobalLock(stgDesc.hGlobal);
+  if (!pLockedDesc) {
+    ::ReleaseStgMedium(&stgDesc);
+    return false;
+  }
+
+  UINT cItems = 0;
+  if (isWide)
+    cItems = static_cast<FILEGROUPDESCRIPTORW *>(pLockedDesc)->cItems;
+  else
+    cItems = static_cast<FILEGROUPDESCRIPTORA *>(pLockedDesc)->cItems;
+
+  bool anySucceeded = false;
+
+  for (UINT i = 0; i < cItems; ++i) {
+    DWORD dwFlags = 0;
+    DWORD dwAttributes = 0;
+    FILETIME ftCreate = {};
+    FILETIME ftWrite = {};
+    ULONGLONG fileSize = 0;
+    bool hasSize = false;
+    CString rawName;
+
+    if (isWide) {
+      const FILEDESCRIPTORW &fd =
+          static_cast<FILEGROUPDESCRIPTORW *>(pLockedDesc)->fgd[i];
+      dwFlags = fd.dwFlags;
+      dwAttributes = fd.dwFileAttributes;
+      ftCreate = fd.ftCreationTime;
+      ftWrite = fd.ftLastWriteTime;
+      if (dwFlags & FD_FILESIZE) {
+        fileSize = (static_cast<ULONGLONG>(fd.nFileSizeHigh) << 32) |
+                   fd.nFileSizeLow;
+        hasSize = true;
+      }
+      rawName = fd.cFileName;
+    } else {
+      const FILEDESCRIPTORA &fd =
+          static_cast<FILEGROUPDESCRIPTORA *>(pLockedDesc)->fgd[i];
+      dwFlags = fd.dwFlags;
+      dwAttributes = fd.dwFileAttributes;
+      ftCreate = fd.ftCreationTime;
+      ftWrite = fd.ftLastWriteTime;
+      if (dwFlags & FD_FILESIZE) {
+        fileSize = (static_cast<ULONGLONG>(fd.nFileSizeHigh) << 32) |
+                   fd.nFileSizeLow;
+        hasSize = true;
+      }
+      rawName = CString(fd.cFileName);
+    }
+
+    CString relPath = SanitizeVirtualRelativePath(rawName);
+    if (relPath.IsEmpty())
+      continue;
+
+    CString fullPath = baseDir + relPath;
+
+    if ((dwFlags & FD_ATTRIBUTES) &&
+        (dwAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      int dirRes = ::SHCreateDirectoryEx(NULL, fullPath, NULL);
+      if (dirRes == ERROR_SUCCESS || dirRes == ERROR_ALREADY_EXISTS ||
+          dirRes == ERROR_FILE_EXISTS) {
+        anySucceeded = true;
+      }
+      continue;
+    }
+
+    int lastSlash = fullPath.ReverseFind(_T('\\'));
+    if (lastSlash > 0) {
+      CString parentDir = fullPath.Left(lastSlash);
+      ::SHCreateDirectoryEx(NULL, parentDir, NULL);
+    }
+
+    fullPath = MakeUniqueFilePath(fullPath);
+
+    FORMATETC feContent = {};
+    feContent.cfFormat = static_cast<CLIPFORMAT>(CF_FILECONTENTS);
+    feContent.dwAspect = DVASPECT_CONTENT;
+    feContent.lindex = static_cast<LONG>(i);
+    feContent.tymed = TYMED_ISTREAM | TYMED_HGLOBAL | TYMED_ISTORAGE;
+
+    STGMEDIUM stgContent = {};
+    if (FAILED(pDataObj->GetData(&feContent, &stgContent))) {
+      continue;
+    }
+
+    bool wroteFile = false;
+
+    if (stgContent.tymed == TYMED_ISTORAGE && stgContent.pstg) {
+      IStorage *pDestStg = NULL;
+      HRESULT hrStg = ::StgCreateDocfile(
+          fullPath, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0,
+          &pDestStg);
+      if (SUCCEEDED(hrStg) && pDestStg) {
+        if (SUCCEEDED(stgContent.pstg->CopyTo(0, NULL, NULL, pDestStg))) {
+          pDestStg->Commit(STGC_DEFAULT);
+          wroteFile = true;
+        }
+        pDestStg->Release();
+      }
+    } else if (stgContent.tymed == TYMED_ISTREAM && stgContent.pstm) {
+      HANDLE hFile = ::CreateFile(fullPath, GENERIC_WRITE, 0, NULL,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (hFile != INVALID_HANDLE_VALUE) {
+        wroteFile = WriteStreamToFile(stgContent.pstm, hFile);
+        if (wroteFile && ((dwFlags & FD_CREATETIME) || (dwFlags & FD_WRITESTIME))) {
+          ::SetFileTime(hFile, (dwFlags & FD_CREATETIME) ? &ftCreate : NULL,
+                        NULL, (dwFlags & FD_WRITESTIME) ? &ftWrite : NULL);
+        }
+        ::CloseHandle(hFile);
+        if (!wroteFile)
+          ::DeleteFile(fullPath);
+      }
+    } else if (stgContent.tymed == TYMED_HGLOBAL && stgContent.hGlobal) {
+      const BYTE *pBytes =
+          static_cast<const BYTE *>(::GlobalLock(stgContent.hGlobal));
+      if (pBytes) {
+        SIZE_T globalSize = ::GlobalSize(stgContent.hGlobal);
+        ULONGLONG bytesToWrite =
+            (hasSize && fileSize <= globalSize) ? fileSize : globalSize;
+        HANDLE hFile = ::CreateFile(fullPath, GENERIC_WRITE, 0, NULL,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) {
+          wroteFile = true;
+          ULONGLONG offset = 0;
+          while (offset < bytesToWrite) {
+            ULONGLONG remaining = bytesToWrite - offset;
+            DWORD chunk = static_cast<DWORD>(
+                remaining < 0x10000000ULL ? remaining : 0x10000000ULL);
+            DWORD cbWritten = 0;
+            if (!::WriteFile(hFile, pBytes + offset, chunk, &cbWritten, NULL) ||
+                cbWritten != chunk) {
+              wroteFile = false;
+              break;
+            }
+            offset += cbWritten;
+          }
+          if (wroteFile &&
+              ((dwFlags & FD_CREATETIME) || (dwFlags & FD_WRITESTIME))) {
+            ::SetFileTime(hFile, (dwFlags & FD_CREATETIME) ? &ftCreate : NULL,
+                          NULL, (dwFlags & FD_WRITESTIME) ? &ftWrite : NULL);
+          }
+          ::CloseHandle(hFile);
+          if (!wroteFile)
+            ::DeleteFile(fullPath);
+        }
+        ::GlobalUnlock(stgContent.hGlobal);
+      }
+    }
+
+    ::ReleaseStgMedium(&stgContent);
+
+    if (wroteFile) {
+      if ((dwFlags & FD_ATTRIBUTES) && dwAttributes != 0) {
+        DWORD safeAttribs =
+            dwAttributes &
+            (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+             FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+        if (safeAttribs)
+          ::SetFileAttributes(fullPath, safeAttribs);
+      }
+      anySucceeded = true;
+    }
+  }
+
+  ::GlobalUnlock(stgDesc.hGlobal);
+  ::ReleaseStgMedium(&stgDesc);
+
+  return anySucceeded;
 }
 
 CString XFormatNumber(LPCTSTR lpszNumber, int nFracDigits) {
@@ -549,6 +849,8 @@ TCHAR *AllocateNullPath(const TCHAR *str, int &buf_size) {
 
 UINT __cdecl FileOperationInternal(LPVOID info) {
   AddFOPThread();
+  HRESULT hrCom = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
   SHFILEOPSTRUCT *fo = (SHFILEOPSTRUCT *)info;
   auto ret = SHFileOperation(fo);
 
@@ -564,6 +866,9 @@ UINT __cdecl FileOperationInternal(LPVOID info) {
 
   delete fo;
 
+  if (SUCCEEDED(hrCom))
+    ::CoUninitialize();
+
   RemoveFOPThread();
 
   return TRUE;
@@ -578,39 +883,56 @@ bool FileOperation(CWnd *pWnd, CSelRowArray &ar, UINT wFunc,
 
   TCHAR *pFrom = AllocateNullPaths(ar, size);
 
-  SHFILEOPSTRUCT *fo = new SHFILEOPSTRUCT;
+  SHFILEOPSTRUCT *fo = new SHFILEOPSTRUCT();
 
-  //fo->hwnd = pWnd->GetSafeHwnd();
-  fo->hwnd = 0;
+  if (pWnd && ::IsWindow(pWnd->GetSafeHwnd()))
+    fo->hwnd = pWnd->GetSafeHwnd();
+  else if (AfxGetMainWnd() && ::IsWindow(AfxGetMainWnd()->GetSafeHwnd()))
+    fo->hwnd = AfxGetMainWnd()->GetSafeHwnd();
+  else
+    fo->hwnd = NULL;
 
   fo->wFunc = wFunc;
   fo->fFlags = fFlags;
   fo->pFrom = pFrom;
   if (pTo) {
-    fo->pTo = new TCHAR[_tcsclen(pTo) + 1];
-    _tcscpy((TCHAR *)fo->pTo, pTo);
-  } else
+    int toSize = 0;
+    fo->pTo = AllocateNullPath(pTo, toSize);
+  } else {
     fo->pTo = NULL;
+  }
 
   fo->lpszProgressTitle = NULL;
 
-  //int ret = SHFileOperation (fo);
   AfxBeginThread(FileOperationInternal, (LPVOID)fo);
 
-  // return ret == 0;
   return true;
 }
 
 bool IsSubFolder(const TCHAR *folder1, const TCHAR *folder2) {
+  if (!folder1 || !folder2 || !folder1[0] || !folder2[0])
+    return false;
+
   CString fld1 = folder1;
   CString fld2 = folder2;
 
   fld1.MakeLower();
   fld2.MakeLower();
 
-  int pos = fld1.Find(fld2);
-  if (pos == 0)
+  fld1.TrimRight(_T('\\'));
+  fld2.TrimRight(_T('\\'));
+
+  if (fld2.IsEmpty())
+    return false;
+
+  if (fld1 == fld2)
     return true;
+
+  if (fld1.GetLength() > fld2.GetLength() &&
+      _tcsncmp(fld1, fld2, fld2.GetLength()) == 0 &&
+      fld1[fld2.GetLength()] == _T('\\')) {
+    return true;
+  }
 
   return false;
 }
@@ -631,7 +953,7 @@ void CopyToClipboard(CSelRowArray &ar, DWORD effect) {
   HANDLE hGlobalDropEffect, hGlobalDrop, hGlobalFileName;
   BYTE *lpGlobalDrop, *lpGlobalFileName;
   DWORD *lpGlobalDropEffect;
-  DROPFILES df;
+  DROPFILES df = {};
     
   if (ar.size() == NULL)
     return;

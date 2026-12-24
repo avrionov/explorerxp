@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -22,6 +23,7 @@
 
 #define WM_SEARCH_SCAN_DONE (WM_APP + 107)
 #define WM_SEARCH_INDEX_UPDATED (WM_APP + 108)
+#define WM_SEARCH_RESULTS_READY (WM_APP + 109)
 
 class CSearchPanel;
 
@@ -85,10 +87,26 @@ class CSearchPanel : public CWnd {
   CSearchDropTarget m_DropTarget;
   int m_nDropHiliteItem;
 
-  std::unique_ptr<CFileCollector> m_pCollector;
+  std::shared_ptr<CFileCollector> m_pCollector;
   TMftFileInfofoVector m_Matches;
 
+  struct PendingSearchRequest {
+    std::shared_ptr<CFileCollector> collector;
+    std::wstring query;
+    SearchCategory category = SearchCategory::Everything;
+    int sortCol = 0;
+    bool sortAsc = true;
+    uint64_t gen = 0;
+  };
+
   std::shared_ptr<std::atomic<bool>> m_pAlive;
+  std::shared_ptr<std::atomic<uint64_t>> m_pSearchGen;
+  std::mutex m_SearchMutex;
+  std::condition_variable m_SearchCv;
+  PendingSearchRequest m_PendingSearch;
+  bool m_bHasPendingSearch;
+  bool m_bStopSearchThread;
+  std::thread m_SearchThread;
   std::atomic<bool> m_bStopWatcher;
   std::thread m_WatcherThread;
   std::mutex m_QueryMutex;
@@ -103,6 +121,8 @@ class CSearchPanel : public CWnd {
 
   void StartUsnWatcher();
   void StopUsnWatcher();
+  void StartSearchWorker();
+  void StopSearchWorker();
   void LayoutControls(int cx, int cy);
   SearchCategory GetSelectedCategory() const;
   void RunSearch(bool bShowWaitCursor = true);
@@ -133,6 +153,7 @@ class CSearchPanel : public CWnd {
   afx_msg void OnTimer(UINT_PTR nIDEvent);
   afx_msg LRESULT OnScanDone(WPARAM wParam, LPARAM lParam);
   afx_msg LRESULT OnIndexUpdated(WPARAM wParam, LPARAM lParam);
+  afx_msg LRESULT OnSearchResultsReady(WPARAM wParam, LPARAM lParam);
   afx_msg void OnGetDispInfo(NMHDR* pNMHDR, LRESULT* pResult);
   afx_msg void OnColumnClick(NMHDR* pNMHDR, LRESULT* pResult);
   afx_msg void OnDblClkList(NMHDR* pNMHDR, LRESULT* pResult);

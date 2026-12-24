@@ -795,27 +795,27 @@ BOOL CWindowTabCtrl::PreTranslateMessage(MSG* pMsg) {
 
 DROPEFFECT CWindowTabCtrl::OnDragEnter(COleDataObject* pDataObject, DWORD dwKeyState,
                                        CPoint point) {
+	m_DropFiles.clear();
+	m_DropFolder.Empty();
+	m_bDragDataAcceptable =
+		ReadHDropData(pDataObject, m_DropFiles, m_DropFolder) ||
+		HasVirtualFileData(pDataObject);
+
 	int item = HitTestTab(point);
 	if (item != m_nDropTab) {
 		m_nDropTab = item;
 		Invalidate(FALSE);
 	}
-	if (item < 0)
+	if (item < 0 || !m_bDragDataAcceptable)
 		return DROPEFFECT_NONE;
 
 	CExplorerXPView* pView = GetView(item);
 	if (!pView)
 		return DROPEFFECT_NONE;
 
-	m_DropFiles.clear();
-	m_DropFolder.Empty();
 	m_LastDropFolder = pView->GetViewer()->GetTitle();
-
-	if (ReadHDropData(pDataObject, m_DropFiles, m_DropFolder)) {
-		return pView->GetViewer()->CalcDropEffect(m_DropFiles, m_LastDropFolder,
-		                                          m_DropFolder, dwKeyState);
-	}
-	return DROPEFFECT_NONE;
+	return pView->GetViewer()->CalcDropEffect(m_DropFiles, m_LastDropFolder,
+	                                          m_DropFolder, dwKeyState);
 }
 
 DROPEFFECT CWindowTabCtrl::OnDragOver(COleDataObject* /*pDataObject*/, DWORD dwKeyState,
@@ -825,7 +825,7 @@ DROPEFFECT CWindowTabCtrl::OnDragOver(COleDataObject* /*pDataObject*/, DWORD dwK
 		m_nDropTab = item;
 		Invalidate(FALSE);
 	}
-	if (item < 0)
+	if (item < 0 || !m_bDragDataAcceptable)
 		return DROPEFFECT_NONE;
 
 	CExplorerXPView* pView = GetView(item);
@@ -839,6 +839,8 @@ DROPEFFECT CWindowTabCtrl::OnDragOver(COleDataObject* /*pDataObject*/, DWORD dwK
 
 void CWindowTabCtrl::OnDragLeave() {
 	m_DropFolder.Empty();
+	m_DropFiles.clear();
+	m_bDragDataAcceptable = false;
 	if (m_nDropTab != -1) {
 		m_nDropTab = -1;
 		Invalidate(FALSE);

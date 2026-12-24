@@ -131,8 +131,11 @@ BOOL CSearchDropTarget::OnDrop(CWnd* /*pWnd*/, COleDataObject* pDataObject,
 
 CSearchPanel::CSearchPanel()
     : m_nDropHiliteItem(-1),
-      m_pCollector(std::make_unique<CFileCollector>()),
+      m_pCollector(std::make_shared<CFileCollector>()),
       m_pAlive(std::make_shared<std::atomic<bool>>(true)),
+      m_pSearchGen(std::make_shared<std::atomic<uint64_t>>(0)),
+      m_bHasPendingSearch(false),
+      m_bStopSearchThread(false),
       m_bStopWatcher(false),
       m_ActiveCategory(SearchCategory::Everything),
       m_bScanning(false),
@@ -141,9 +144,13 @@ CSearchPanel::CSearchPanel()
       m_bSortAsc(true) {}
 
 CSearchPanel::~CSearchPanel() {
+  if (m_pSearchGen) {
+    ++(*m_pSearchGen);
+  }
   if (m_pAlive) {
     m_pAlive->store(false);
   }
+  StopSearchWorker();
   StopUsnWatcher();
 }
 
@@ -158,6 +165,7 @@ BEGIN_MESSAGE_MAP(CSearchPanel, CWnd)
   ON_CBN_SELCHANGE(IDC_SEARCH_CATEGORY, OnCategoryChanged)
   ON_MESSAGE(WM_SEARCH_SCAN_DONE, OnScanDone)
   ON_MESSAGE(WM_SEARCH_INDEX_UPDATED, OnIndexUpdated)
+  ON_MESSAGE(WM_SEARCH_RESULTS_READY, OnSearchResultsReady)
   ON_NOTIFY(LVN_GETDISPINFO, IDC_SEARCH_LIST, OnGetDispInfo)
   ON_NOTIFY(LVN_COLUMNCLICK, IDC_SEARCH_LIST, OnColumnClick)
   ON_NOTIFY(NM_DBLCLK, IDC_SEARCH_LIST, OnDblClkList)
@@ -255,9 +263,13 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
 }
 
 void CSearchPanel::OnDestroy() {
+  if (m_pSearchGen) {
+    ++(*m_pSearchGen);
+  }
   if (m_pAlive) {
     m_pAlive->store(false);
   }
+  StopSearchWorker();
   StopUsnWatcher();
   KillTimer(TIMER_SEARCH_DEBOUNCE);
   KillTimer(TIMER_BG_REFRESH);
@@ -414,6 +426,9 @@ void CSearchPanel::StartScan() {
     return;
 
   StopUsnWatcher();
+  if (m_pSearchGen) {
+    ++(*m_pSearchGen);
+  }
   m_bScanning = true;
   m_Matches.clear();
   if (::IsWindow(m_List.GetSafeHwnd())) {
@@ -455,7 +470,7 @@ LRESULT CSearchPanel::OnScanDone(WPARAM /*wParam*/, LPARAM lParam) {
   m_bHasScanned = true;
 
   if (pResult && pResult->first) {
-    m_pCollector = std::move(pResult->first);
+    m_pCollector = std::shared_ptr<CFileCollector>(std::move(pResult->first));
     m_ScanSpan = pResult->second;
   }
 
@@ -494,11 +509,17 @@ LRESULT CSearchPanel::OnIndexUpdated(WPARAM /*wParam*/, LPARAM /*lParam*/) {
 }
 
 void CSearchPanel::OnEnChangeSearch() {
+  if (m_pSearchGen) {
+    ++(*m_pSearchGen);
+  }
+  int len = 0;
   if (::IsWindow(m_ClearBtn.GetSafeHwnd()) &&
       ::IsWindow(m_SearchEdit.GetSafeHwnd())) {
-    m_ClearBtn.EnableWindow(m_SearchEdit.GetWindowTextLength() > 0);
+    len = m_SearchEdit.GetWindowTextLength();
+    m_ClearBtn.EnableWindow(len > 0);
   }
-  SetTimer(TIMER_SEARCH_DEBOUNCE, 120, NULL);
+  UINT debounceMs = (len > 0 && len <= 2) ? 200 : 120;
+  SetTimer(TIMER_SEARCH_DEBOUNCE, debounceMs, NULL);
 }
 
 void CSearchPanel::OnTimer(UINT_PTR nIDEvent) {
@@ -540,7 +561,88 @@ SearchCategory CSearchPanel::GetSelectedCategory() const {
   return static_cast<SearchCategory>(sel);
 }
 
-void CSearchPanel::RunSearch(bool bShowWaitCursor) {
+struct AsyncSearchResult {
+  uint64_t gen = 0;
+  TMftFileInfofoVector matches;
+};
+
+void CSearchPanel::StartSearchWorker() {
+  if (m_SearchThread.joinable())
+    return;
+
+  m_bStopSearchThread = false;
+  HWND hWnd = GetSafeHwnd();
+  auto alive = m_pAlive;
+  auto pSearchGen = m_pSearchGen;
+
+  m_SearchThread = std::thread([this, hWnd, alive, pSearchGen]() {
+    for (;;) {
+      PendingSearchRequest req;
+      {
+        std::unique_lock<std::mutex> lock(m_SearchMutex);
+        m_SearchCv.wait(lock, [this]() {
+          return m_bStopSearchThread || m_bHasPendingSearch;
+        });
+        if (m_bStopSearchThread)
+          return;
+        req = std::move(m_PendingSearch);
+        m_bHasPendingSearch = false;
+      }
+
+      if (!req.collector || !alive->load() ||
+          pSearchGen->load(std::memory_order_relaxed) != req.gen) {
+        continue;
+      }
+
+      auto pRes = std::make_unique<AsyncSearchResult>();
+      pRes->gen = req.gen;
+
+      if (!req.collector->match_string(req.query.c_str(), pRes->matches,
+                                       req.category, pSearchGen.get(),
+                                       req.gen)) {
+        continue;
+      }
+
+      if (req.sortCol != 0 || !req.sortAsc) {
+        if (!req.collector->sort_matches(pRes->matches, req.sortCol,
+                                         req.sortAsc, pSearchGen.get(),
+                                         req.gen)) {
+          continue;
+        }
+      }
+
+      if (!alive->load() ||
+          pSearchGen->load(std::memory_order_relaxed) != req.gen ||
+          !::IsWindow(hWnd)) {
+        continue;
+      }
+
+      AsyncSearchResult* raw = pRes.release();
+      if (!::PostMessage(hWnd, WM_SEARCH_RESULTS_READY, 0,
+                         reinterpret_cast<LPARAM>(raw))) {
+        delete raw;
+      }
+    }
+  });
+}
+
+void CSearchPanel::StopSearchWorker() {
+  if (m_pSearchGen) {
+    ++(*m_pSearchGen);
+  }
+  {
+    std::lock_guard<std::mutex> lock(m_SearchMutex);
+    m_bStopSearchThread = true;
+    m_bHasPendingSearch = false;
+    m_PendingSearch.collector.reset();
+  }
+  m_SearchCv.notify_all();
+  if (m_SearchThread.joinable()) {
+    m_SearchThread.join();
+  }
+}
+
+void CSearchPanel::RunSearch(bool /*bShowWaitCursor*/) {
   if (!m_bHasScanned) {
     if (!m_bScanning) {
       StartScan();
@@ -565,6 +667,8 @@ void CSearchPanel::RunSearch(bool bShowWaitCursor) {
     m_ActiveCategory = category;
   }
 
+  const uint64_t gen = ++(*m_pSearchGen);
+
   if (query.IsEmpty() && category == SearchCategory::Everything) {
     m_Matches.clear();
     m_List.SetItemCountEx(0, LVSICF_NOSCROLL);
@@ -579,15 +683,30 @@ void CSearchPanel::RunSearch(bool bShowWaitCursor) {
     return;
   }
 
-  std::unique_ptr<CWaitCursor> pWait;
-  if (bShowWaitCursor) {
-    pWait = std::make_unique<CWaitCursor>();
+  StartSearchWorker();
+  {
+    std::lock_guard<std::mutex> lock(m_SearchMutex);
+    m_PendingSearch.collector = m_pCollector;
+    m_PendingSearch.query.assign(static_cast<LPCWSTR>(query));
+    m_PendingSearch.category = category;
+    m_PendingSearch.sortCol = m_nSortCol;
+    m_PendingSearch.sortAsc = m_bSortAsc;
+    m_PendingSearch.gen = gen;
+    m_bHasPendingSearch = true;
   }
-  m_pCollector->match_string(query, m_Matches, category);
-  if (m_nSortCol != 0 || !m_bSortAsc) {
-    SortMatches();
-  }
+  m_SearchCv.notify_one();
+}
 
+LRESULT CSearchPanel::OnSearchResultsReady(WPARAM /*wParam*/, LPARAM lParam) {
+  std::unique_ptr<AsyncSearchResult> pRes(
+      reinterpret_cast<AsyncSearchResult*>(lParam));
+  if (!pRes)
+    return 0;
+
+  if (pRes->gen != m_pSearchGen->load(std::memory_order_relaxed))
+    return 0;
+
+  m_Matches.swap(pRes->matches);
   m_List.SetItemCountEx(static_cast<int>(m_Matches.size()), LVSICF_NOSCROLL);
   m_List.Invalidate();
 
@@ -595,47 +714,12 @@ void CSearchPanel::RunSearch(bool bShowWaitCursor) {
   msg.Format(m_Matches.size() == 1 ? _T("%s match") : _T("%s matches"),
              static_cast<LPCTSTR>(FormatCountWithCommas(m_Matches.size())));
   UpdateStatus(msg);
+  return 0;
 }
 
 void CSearchPanel::SortMatches() {
-  const bool asc = m_bSortAsc;
-  switch (m_nSortCol) {
-    case 0:
-      std::sort(m_Matches.begin(), m_Matches.end(),
-                [asc](const MftFileInfo& a, const MftFileInfo& b) {
-                  int cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
-                  return asc ? (cmp < 0) : (cmp > 0);
-                });
-      break;
-    case 1:
-      std::sort(m_Matches.begin(), m_Matches.end(),
-                [this, asc](const MftFileInfo& a, const MftFileInfo& b) {
-                  std::wstring pa = m_pCollector->getPath(a);
-                  std::wstring pb = m_pCollector->getPath(b);
-                  int cmp = _wcsicmp(pa.c_str(), pb.c_str());
-                  if (cmp == 0)
-                    cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
-                  return asc ? (cmp < 0) : (cmp > 0);
-                });
-      break;
-    case 2:
-      std::sort(m_Matches.begin(), m_Matches.end(),
-                [asc](const MftFileInfo& a, const MftFileInfo& b) {
-                  if (a.fileSize != b.fileSize)
-                    return asc ? (a.fileSize < b.fileSize)
-                               : (a.fileSize > b.fileSize);
-                  return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-                });
-      break;
-    case 3:
-      std::sort(m_Matches.begin(), m_Matches.end(),
-                [asc](const MftFileInfo& a, const MftFileInfo& b) {
-                  LONG cmp = ::CompareFileTime(&a.lastWriteTime, &b.lastWriteTime);
-                  if (cmp != 0)
-                    return asc ? (cmp < 0) : (cmp > 0);
-                  return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-                });
-      break;
+  if (m_pCollector) {
+    m_pCollector->sort_matches(m_Matches, m_nSortCol, m_bSortAsc);
   }
 }
 
@@ -717,9 +801,12 @@ void CSearchPanel::OnColumnClick(NMHDR* pNMHDR, LRESULT* pResult) {
     m_bSortAsc = true;
   }
 
-  CWaitCursor wait;
-  SortMatches();
-  m_List.Invalidate();
+  if (m_Matches.size() > 25000) {
+    RunSearch(false);
+  } else {
+    SortMatches();
+    m_List.Invalidate();
+  }
   *pResult = 0;
 }
 
@@ -801,42 +888,7 @@ void CSearchPanel::BeginDragSelection() {
   if (ar.empty())
     return;
 
-  int bufSize = 0;
-  TCHAR* pPaths = AllocateNullPaths(ar, bufSize);
-  if (!pPaths)
-    return;
-
-  HGLOBAL hGlobal = ::GlobalAlloc(GHND, sizeof(DROPFILES) + bufSize);
-  if (!hGlobal) {
-    delete[] pPaths;
-    return;
-  }
-
-  BYTE* pMem = static_cast<BYTE*>(::GlobalLock(hGlobal));
-  if (pMem) {
-    DROPFILES df = {0};
-    df.pFiles = sizeof(DROPFILES);
-#ifdef _UNICODE
-    df.fWide = TRUE;
-#else
-    df.fWide = FALSE;
-#endif
-    memcpy(pMem, &df, sizeof(DROPFILES));
-    memcpy(pMem + sizeof(DROPFILES), pPaths, bufSize);
-    ::GlobalUnlock(hGlobal);
-  }
-  delete[] pPaths;
-
-  COleDataSource dataSource;
-  dataSource.CacheGlobalData(CF_HDROP, hGlobal);
-
-  CPoint pt;
-  ::GetCursorPos(&pt);
-  CRect dragRect(pt, CSize(10, 10));
-  dragRect.OffsetRect(-5, -5);
-
-  dataSource.DoDragDrop(
-      DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &dragRect);
+  DoDragDrop(ar);
 }
 
 CString CSearchPanel::GetDropTargetFolder(CPoint listPt, int& outHitItem) const {
@@ -869,7 +921,14 @@ void CSearchPanel::SetDropHilite(int nItem) {
 
 DROPEFFECT CSearchPanel::OnListDragOver(COleDataObject* pDataObject,
                                         DWORD dwKeyState, CPoint point) {
-  if (!pDataObject || !pDataObject->IsDataAvailable(CF_HDROP)) {
+  if (!pDataObject) {
+    SetDropHilite(-1);
+    return DROPEFFECT_NONE;
+  }
+
+  bool hasHDrop = pDataObject->IsDataAvailable(CF_HDROP) != FALSE;
+  bool hasVirtual = !hasHDrop && HasVirtualFileData(pDataObject);
+  if (!hasHDrop && !hasVirtual) {
     SetDropHilite(-1);
     return DROPEFFECT_NONE;
   }
@@ -883,9 +942,11 @@ DROPEFFECT CSearchPanel::OnListDragOver(COleDataObject* pDataObject,
 
   CSelRowArray ar;
   CString sourceFolder;
-  if (!ReadHDropData(pDataObject, ar, sourceFolder) || ar.empty()) {
-    SetDropHilite(-1);
-    return DROPEFFECT_NONE;
+  if (hasHDrop) {
+    if (!ReadHDropData(pDataObject, ar, sourceFolder) || ar.empty()) {
+      SetDropHilite(-1);
+      return DROPEFFECT_NONE;
+    }
   }
 
   SetDropHilite(hitItem);
@@ -900,7 +961,7 @@ BOOL CSearchPanel::OnListDrop(COleDataObject* pDataObject,
                               DROPEFFECT dropEffect, CPoint point) {
   SetDropHilite(-1);
 
-  if (!pDataObject || !pDataObject->IsDataAvailable(CF_HDROP))
+  if (!pDataObject)
     return FALSE;
 
   int hitItem = -1;
@@ -910,8 +971,12 @@ BOOL CSearchPanel::OnListDrop(COleDataObject* pDataObject,
 
   CSelRowArray ar;
   CString sourceFolder;
-  if (!ReadHDropData(pDataObject, ar, sourceFolder) || ar.empty())
+  if (!ReadHDropData(pDataObject, ar, sourceFolder) || ar.empty()) {
+    if (HasVirtualFileData(pDataObject)) {
+      return DropVirtualFiles(pDataObject, destFolder) ? TRUE : FALSE;
+    }
     return FALSE;
+  }
 
   if (dropEffect == DROPEFFECT_LINK) {
     return CreateShortcuts(ar, destFolder) ? TRUE : FALSE;

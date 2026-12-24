@@ -115,7 +115,7 @@ BOOL CSingleInstance::Create( UINT nID, CCommandLineInfo &cmdInfo )
 	wndcls.lpfnWndProc = AfxWndProc;
 	wndcls.hInstance = AfxGetInstanceHandle();
 	wndcls.hIcon = LoadIcon( wndcls.hInstance, MAKEINTRESOURCE( nID ) );//or AFX_IDI_STD_FRAME; 
-	wndcls.hCursor = LoadCursor( wndcls.hInstance, IDC_ARROW );
+	wndcls.hCursor = ::LoadCursor( NULL, IDC_ARROW );
 	wndcls.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
 	wndcls.lpszMenuName = NULL;//You may need to fix this
 	wndcls.lpszClassName = m_strClassName; // my class name

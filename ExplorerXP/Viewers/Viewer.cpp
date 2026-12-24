@@ -58,7 +58,11 @@ bool CViewer::OnDrop (COleDataObject *object, DROPEFFECT dwEffect , const TCHAR 
 	dest_folder = pTo;
 	
 	if (!ReadHDropData (object, ar, source_folder))
+	{
+		if (HasVirtualFileData (object))
+			return DropVirtualFiles (object, dest_folder);
 		return false;
+	}
 
 	UINT file_oper = FO_COPY;
 

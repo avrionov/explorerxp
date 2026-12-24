@@ -197,11 +197,17 @@ extern UINT CF_PERFORMEDDROPEFFECT;
 extern UINT CF_PREFERREDDROPEFFECT;
 extern UINT CF_LOGICALPERFORMEDDROPEFFECT;
 extern UINT CF_FILENAME;
+extern UINT CF_FILEDESCRIPTORW;
+extern UINT CF_FILEDESCRIPTORA;
+extern UINT CF_FILECONTENTS;
 
 void RegisterShellClipboardFormats ();
 
 bool ReadDropEffect (COleDataObject *pObject, DROPEFFECT &dropEffect);
 bool ReadHDropData (COleDataObject *pObject, CSelRowArray &ar, CString &source_folder);
+bool HasVirtualFileData (COleDataObject *pObject);
+bool DropVirtualFiles (COleDataObject *pObject, const TCHAR *destFolder);
+void DoDragDrop (CSelRowArray &ar);
 HICON GetSpecialFolderSmallIcon (int nFolder);
 
 void OpenFolder (const TCHAR *folder_name);

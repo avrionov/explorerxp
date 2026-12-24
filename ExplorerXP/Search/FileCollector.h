@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -160,9 +162,15 @@ class CFileCollector {
   CFileCollector& operator=(const CFileCollector&) = delete;
 
   void scan_fast(const TCHAR* path, CWnd* pWnd);
-  void match_string(
+  bool match_string(
       const TCHAR* string, TMftFileInfofoVector& result,
-      SearchCategory category = SearchCategory::Everything) const;
+      SearchCategory category = SearchCategory::Everything,
+      const std::atomic<uint64_t>* pCancelGen = nullptr,
+      uint64_t expectedGen = 0) const;
+  bool sort_matches(
+      TMftFileInfofoVector& matches, int sortCol, bool sortAsc,
+      const std::atomic<uint64_t>* pCancelGen = nullptr,
+      uint64_t expectedGen = 0) const;
   size_t getCount() const;
   int getIndexedDriveCount() const { return m_indexedDrives; }
   int getFailedDriveCount() const { return m_failedDrives; }
@@ -206,6 +214,8 @@ class CFileCollector {
   void RemoveByKeyUnlocked(uint64_t key);
 
   mutable std::shared_mutex m_mutex;
+  struct MatchPool;
+  mutable std::unique_ptr<MatchPool> m_matchPool;
   TMftFileInfofoVector _fileList;
   std::vector<std::wstring> _paths;
   std::unordered_map<uint64_t, size_t> _frnToIndex;

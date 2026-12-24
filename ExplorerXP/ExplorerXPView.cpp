@@ -950,7 +950,8 @@ DROPEFFECT CExplorerXPView::OnDragEnter(COleDataObject *pDataObject,
 
   m_LastDropFolder = m_pViewer->GetTitle();
 
-  if (ReadHDropData(pDataObject, m_DropFiles, m_DropFolder)) {
+  if (ReadHDropData(pDataObject, m_DropFiles, m_DropFolder) ||
+      HasVirtualFileData(pDataObject)) {
     m_bDragDataAcceptable = true;
 
     if (m_pViewer->CanDropToSubs())
@@ -1277,52 +1278,152 @@ bool CExplorerXPView::FileOperation(COleDataObject *object, bool bClipboard,
   return ret;
 }
 
+static IDataObject *CreateShellDataObject(const CSelRowArray &ar, HWND hwnd) {
+  if (ar.empty())
+    return NULL;
+
+  CString commonParent;
+  std::vector<CString> childNames;
+  childNames.reserve(ar.size());
+
+  for (size_t i = 0; i < ar.size(); ++i) {
+    CString fullPath = ar[i].m_Path;
+    fullPath.TrimRight(_T('\\'));
+    int slashPos = fullPath.ReverseFind(_T('\\'));
+    if (slashPos < 0)
+      return NULL;
+
+    CString parent = fullPath.Left(slashPos);
+    if (parent.GetLength() == 2 && parent[1] == _T(':'))
+      parent += _T('\\');
+    CString name = fullPath.Mid(slashPos + 1);
+    if (name.IsEmpty())
+      return NULL;
+
+    if (i == 0) {
+      commonParent = parent;
+    } else if (commonParent.CompareNoCase(parent) != 0) {
+      return NULL;
+    }
+    childNames.push_back(name);
+  }
+
+  PIDLIST_ABSOLUTE pidlParent = NULL;
+  if (FAILED(::SHParseDisplayName(commonParent, NULL, &pidlParent, 0, NULL)) ||
+      !pidlParent) {
+    return NULL;
+  }
+
+  IShellFolder *pParentFolder = NULL;
+  HRESULT hr = ::SHBindToObject(NULL, pidlParent, NULL, IID_IShellFolder,
+                                reinterpret_cast<void **>(&pParentFolder));
+  ::CoTaskMemFree(pidlParent);
+  if (FAILED(hr) || !pParentFolder)
+    return NULL;
+
+  std::vector<PITEMID_CHILD> childPidls;
+  childPidls.reserve(childNames.size());
+
+  bool allParsed = true;
+  for (size_t i = 0; i < childNames.size(); ++i) {
+    PITEMID_CHILD pidlChild = NULL;
+    CStringW nameW(childNames[i]);
+    if (FAILED(pParentFolder->ParseDisplayName(
+            hwnd, NULL, nameW.GetBuffer(), NULL, &pidlChild, NULL)) ||
+        !pidlChild) {
+      nameW.ReleaseBuffer();
+      allParsed = false;
+      break;
+    }
+    nameW.ReleaseBuffer();
+    childPidls.push_back(pidlChild);
+  }
+
+  IDataObject *pDataObj = NULL;
+  if (allParsed && !childPidls.empty()) {
+    pParentFolder->GetUIObjectOf(
+        hwnd, static_cast<UINT>(childPidls.size()),
+        const_cast<LPCITEMIDLIST *>(
+            reinterpret_cast<LPITEMIDLIST *>(childPidls.data())),
+        IID_IDataObject, NULL, reinterpret_cast<void **>(&pDataObj));
+  }
+
+  for (PITEMID_CHILD pidl : childPidls)
+    ::CoTaskMemFree(pidl);
+  pParentFolder->Release();
+
+  return pDataObj;
+}
+
 void DoDragDrop(CSelRowArray &ar) {
   if (ar.size() == 0)
     return;
 
-  HANDLE hGlobalDrop;
-  DROPFILES df;
-  BYTE *lpGlobalDrop;
+  HWND hwnd = AfxGetMainWnd() ? AfxGetMainWnd()->GetSafeHwnd() : NULL;
+  IDataObject *pShellDataObj = CreateShellDataObject(ar, hwnd);
+  if (pShellDataObj) {
+    typedef HRESULT(WINAPI * PFN_SHDoDragDrop)(HWND, IDataObject *,
+                                               IDropSource *, DWORD, DWORD *);
+    HMODULE hShell32 = ::GetModuleHandle(_T("shell32.dll"));
+    PFN_SHDoDragDrop pfnSHDoDragDrop =
+        hShell32 ? reinterpret_cast<PFN_SHDoDragDrop>(
+                       ::GetProcAddress(hShell32, "SHDoDragDrop"))
+                 : NULL;
 
-  TCHAR *data;
-  int size = 0;
-
-  data = AllocateNullPaths(ar, size);
-  hGlobalDrop = GlobalAlloc(GHND, size + sizeof(df));
-
-  if (hGlobalDrop != NULL) {
-
-    lpGlobalDrop = (BYTE *)GlobalLock(hGlobalDrop);
-    if (lpGlobalDrop != NULL) {
-
-      df.pFiles = sizeof(df);
-      df.fWide = 1;
-
-      memcpy(lpGlobalDrop, &df, sizeof(df));
-
-      lpGlobalDrop += sizeof(df);
-
-      memcpy(lpGlobalDrop, data, size);
-
-      GlobalUnlock(hGlobalDrop);
+    DWORD dwEffect = DROPEFFECT_NONE;
+    if (pfnSHDoDragDrop) {
+      pfnSHDoDragDrop(hwnd, pShellDataObj, NULL,
+                      DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                      &dwEffect);
+    } else {
+      COleDropSource dropSource;
+      IDropSource *pDropSource = reinterpret_cast<IDropSource *>(
+          dropSource.GetInterface(&IID_IDropSource));
+      ::DoDragDrop(pShellDataObj, pDropSource,
+                   DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                   &dwEffect);
     }
-
-    delete[] data;
+    pShellDataObj->Release();
+    return;
   }
 
-  COleDataSource *pDataSource = new COleDataSource;
+  int size = 0;
+  TCHAR *data = AllocateNullPaths(ar, size);
+  if (!data)
+    return;
 
-  pDataSource->CacheGlobalData(CF_HDROP, hGlobalDrop);
+  DROPFILES df = {};
+  HGLOBAL hGlobalDrop = ::GlobalAlloc(GHND, size + sizeof(df));
+  if (hGlobalDrop == NULL) {
+    delete[] data;
+    return;
+  }
+
+  BYTE *lpGlobalDrop = static_cast<BYTE *>(::GlobalLock(hGlobalDrop));
+  if (lpGlobalDrop != NULL) {
+    df.pFiles = sizeof(df);
+#ifdef _UNICODE
+    df.fWide = TRUE;
+#else
+    df.fWide = FALSE;
+#endif
+    memcpy(lpGlobalDrop, &df, sizeof(df));
+    memcpy(lpGlobalDrop + sizeof(df), data, size);
+    ::GlobalUnlock(hGlobalDrop);
+  }
+  delete[] data;
+
+  COleDataSource dataSource;
+  dataSource.CacheGlobalData(CF_HDROP, hGlobalDrop);
+
   CPoint pt;
-  GetCursorPos(&pt);
+  ::GetCursorPos(&pt);
 
   CRect dragRect(pt, CSize(10, 10));
   dragRect.OffsetRect(-5, -5);
 
-  // DROPEFFECT dwEffect = ;
-  pDataSource->DoDragDrop(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-                          &dragRect);
+  dataSource.DoDragDrop(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                        &dragRect);
 }
 
 void CExplorerXPView::OnBeginDrag(NMHDR *pNotifyStruct, LRESULT *pResult) {

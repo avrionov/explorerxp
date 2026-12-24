@@ -6,6 +6,9 @@
 #include <Shlwapi.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -500,10 +503,92 @@ bool CFileCollector::EnumerateMftDataRuns(wchar_t driveLetter) {
   return true;
 }
 
+struct CFileCollector::MatchPool {
+  unsigned int numWorkers = 0;  // helper threads (calling thread runs slot 0)
+  std::vector<std::thread> threads;
+  std::mutex runMutex;
+  std::mutex mtx;
+  std::condition_variable cvStart;
+  std::condition_variable cvDone;
+  const std::function<void(unsigned int)> *currentTask = nullptr;
+  uint64_t generation = 0;
+  unsigned int activeWorkers = 0;
+  bool stop = false;
+
+  explicit MatchPool(unsigned int totalThreads) {
+    numWorkers = (totalThreads > 1) ? (totalThreads - 1) : 0;
+    threads.reserve(numWorkers);
+    for (unsigned int i = 0; i < numWorkers; ++i) {
+      const unsigned int workerSlot = i + 1;
+      threads.emplace_back([this, workerSlot]() {
+        uint64_t seenGen = 0;
+        for (;;) {
+          const std::function<void(unsigned int)> *task = nullptr;
+          {
+            std::unique_lock<std::mutex> lock(mtx);
+            cvStart.wait(lock, [this, seenGen]() {
+              return stop || generation != seenGen;
+            });
+            if (stop)
+              return;
+            seenGen = generation;
+            task = currentTask;
+          }
+          if (task) {
+            (*task)(workerSlot);
+          }
+          {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (--activeWorkers == 0) {
+              cvDone.notify_one();
+            }
+          }
+        }
+      });
+    }
+  }
+
+  ~MatchPool() {
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      stop = true;
+    }
+    cvStart.notify_all();
+    for (auto &t : threads) {
+      if (t.joinable())
+        t.join();
+    }
+  }
+
+  unsigned int totalSlots() const noexcept { return numWorkers + 1; }
+
+  void run(const std::function<void(unsigned int)> &task) {
+    if (numWorkers == 0) {
+      task(0);
+      return;
+    }
+    std::lock_guard<std::mutex> runLock(runMutex);
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      currentTask = &task;
+      activeWorkers = numWorkers;
+      ++generation;
+    }
+    cvStart.notify_all();
+
+    // Execute slot 0 on the calling thread
+    task(0);
+
+    std::unique_lock<std::mutex> lock(mtx);
+    cvDone.wait(lock, [this]() { return activeWorkers == 0; });
+    currentTask = nullptr;
+  }
+};
+
 CFileCollector::CFileCollector()
     : count(0), m_indexedDrives(0), m_failedDrives(0) {}
 
-CFileCollector::~CFileCollector() {}
+CFileCollector::~CFileCollector() = default;
 
 size_t CFileCollector::getCount() const {
   std::shared_lock lock(m_mutex);
@@ -632,14 +717,20 @@ void CFileCollector::scan_all_journals() {
   count = _fileList.size();
 }
 
-void CFileCollector::match_string(const wchar_t *searchPattern,
-                                  TMftFileInfofoVector &result,
-                                  SearchCategory category) const {
+bool CFileCollector::match_string(
+    const wchar_t *searchPattern, TMftFileInfofoVector &result,
+    SearchCategory category, const std::atomic<uint64_t> *pCancelGen,
+    uint64_t expectedGen) const {
+  auto isCanceled = [pCancelGen, expectedGen]() noexcept {
+    return pCancelGen != nullptr &&
+           pCancelGen->load(std::memory_order_relaxed) != expectedGen;
+  };
+
   std::shared_lock lock(m_mutex);
   result.clear();
 
-  if (_fileList.empty())
-    return;
+  if (_fileList.empty() || isCanceled())
+    return !isCanceled();
 
   const std::wstring_view query = searchPattern ? std::wstring_view(searchPattern)
                                                 : std::wstring_view();
@@ -663,67 +754,84 @@ void CFileCollector::match_string(const wchar_t *searchPattern,
   }
 
   if (terms.empty() && category == SearchCategory::Everything)
-    return;
+    return true;
 
   const size_t totalFiles = _fileList.size();
 
-  const unsigned int numThreads =
+  const unsigned int hwThreads =
       (std::max)(1u, std::thread::hardware_concurrency());
-  const size_t chunkSize = (totalFiles + numThreads - 1) / numThreads;
+  const unsigned int targetThreads = (std::min)(hwThreads, 8u);
+  const bool usePool = (totalFiles >= 32768 && targetThreads > 1);
 
+  unsigned int numThreads = 1;
+  if (usePool) {
+    if (!m_matchPool) {
+      m_matchPool = std::make_unique<MatchPool>(targetThreads);
+    }
+    numThreads = m_matchPool->totalSlots();
+  }
+
+  const size_t chunkSize = (totalFiles + numThreads - 1) / numThreads;
   std::vector<TMftFileInfofoVector> threadResults(numThreads);
 
-  {
-    std::vector<std::jthread> workers;
-    workers.reserve(numThreads);
+  auto runChunk = [this, &terms, category, chunkSize, totalFiles,
+                   &threadResults, isCanceled](unsigned int t) {
+    const size_t startIdx = static_cast<size_t>(t) * chunkSize;
+    if (startIdx >= totalFiles)
+      return;
+    const size_t endIdx = (std::min)(startIdx + chunkSize, totalFiles);
 
-    for (unsigned int t = 0; t < numThreads; ++t) {
-      const size_t startIdx = t * chunkSize;
-      const size_t endIdx = (std::min)(startIdx + chunkSize, totalFiles);
+    auto &localList = threadResults[t];
+    localList.reserve(2048);
 
-      if (startIdx >= totalFiles)
-        break;
+    const MftFileInfo *pData = _fileList.data();
 
-      workers.emplace_back(
-          [this, &terms, category, startIdx, endIdx, &threadResults, t]() {
-            auto &localList = threadResults[t];
-            localList.reserve(2048);
-
-            const MftFileInfo *pData = _fileList.data();
-
-            if (terms.empty()) {
-              for (size_t i = startIdx; i < endIdx; ++i) {
-                if (MatchesCategory(pData[i], category)) {
-                  localList.push_back(pData[i]);
-                }
-              }
-            } else if (terms.size() == 1) {
-              const std::wstring_view singleTerm = terms[0];
-              for (size_t i = startIdx; i < endIdx; ++i) {
-                if (MatchesCategory(pData[i], category) &&
-                    ContainsCaseInsensitive(pData[i].name, singleTerm)) {
-                  localList.push_back(pData[i]);
-                }
-              }
-            } else {
-              for (size_t i = startIdx; i < endIdx; ++i) {
-                if (!MatchesCategory(pData[i], category))
-                  continue;
-                bool matchesAll = true;
-                for (const auto &term : terms) {
-                  if (!ContainsCaseInsensitive(pData[i].name, term)) {
-                    matchesAll = false;
-                    break;
-                  }
-                }
-                if (matchesAll) {
-                  localList.push_back(pData[i]);
-                }
-              }
-            }
-          });
+    if (terms.empty()) {
+      for (size_t i = startIdx; i < endIdx; ++i) {
+        if ((i & 4095) == 0 && isCanceled())
+          return;
+        if (MatchesCategory(pData[i], category)) {
+          localList.push_back(pData[i]);
+        }
+      }
+    } else if (terms.size() == 1) {
+      const std::wstring_view singleTerm = terms[0];
+      for (size_t i = startIdx; i < endIdx; ++i) {
+        if ((i & 4095) == 0 && isCanceled())
+          return;
+        if (MatchesCategory(pData[i], category) &&
+            ContainsCaseInsensitive(pData[i].name, singleTerm)) {
+          localList.push_back(pData[i]);
+        }
+      }
+    } else {
+      for (size_t i = startIdx; i < endIdx; ++i) {
+        if ((i & 4095) == 0 && isCanceled())
+          return;
+        if (!MatchesCategory(pData[i], category))
+          continue;
+        bool matchesAll = true;
+        for (const auto &term : terms) {
+          if (!ContainsCaseInsensitive(pData[i].name, term)) {
+            matchesAll = false;
+            break;
+          }
+        }
+        if (matchesAll) {
+          localList.push_back(pData[i]);
+        }
+      }
     }
+  };
+
+  if (usePool) {
+    m_matchPool->run(runChunk);
+  } else {
+    runChunk(0);
   }
+
+  if (isCanceled())
+    return false;
 
   size_t totalMatches = 0;
   for (const auto &localList : threadResults) {
@@ -732,9 +840,86 @@ void CFileCollector::match_string(const wchar_t *searchPattern,
 
   result.reserve(totalMatches);
   for (auto &localList : threadResults) {
+    if (isCanceled()) {
+      result.clear();
+      return false;
+    }
     result.insert(result.end(), std::make_move_iterator(localList.begin()),
                   std::make_move_iterator(localList.end()));
   }
+  return true;
+}
+
+bool CFileCollector::sort_matches(
+    TMftFileInfofoVector &matches, int sortCol, bool sortAsc,
+    const std::atomic<uint64_t> *pCancelGen, uint64_t expectedGen) const {
+  if (pCancelGen != nullptr &&
+      pCancelGen->load(std::memory_order_relaxed) != expectedGen) {
+    return false;
+  }
+
+  switch (sortCol) {
+    case 0:
+      std::sort(matches.begin(), matches.end(),
+                [sortAsc](const MftFileInfo &a, const MftFileInfo &b) {
+                  int cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
+                  return sortAsc ? (cmp < 0) : (cmp > 0);
+                });
+      break;
+    case 1: {
+      // Hold shared lock once and compare directly against _paths (zero heap
+      // allocations and zero per-comparison mutex locks).
+      std::shared_lock lock(m_mutex);
+      const size_t pathsSize = _paths.size();
+      const auto &paths = _paths;
+      std::sort(matches.begin(), matches.end(),
+                [&paths, pathsSize, sortAsc](const MftFileInfo &a,
+                                             const MftFileInfo &b) {
+                  if (a.driveLetter != b.driveLetter) {
+                    int cmp = (a.driveLetter < b.driveLetter) ? -1 : 1;
+                    return sortAsc ? (cmp < 0) : (cmp > 0);
+                  }
+                  int cmp = 0;
+                  if (a.pathId != b.pathId) {
+                    const wchar_t *pa =
+                        (a.pathId < pathsSize && !paths[a.pathId].empty())
+                            ? paths[a.pathId].c_str()
+                            : L"\\";
+                    const wchar_t *pb =
+                        (b.pathId < pathsSize && !paths[b.pathId].empty())
+                            ? paths[b.pathId].c_str()
+                            : L"\\";
+                    cmp = _wcsicmp(pa, pb);
+                  }
+                  if (cmp == 0)
+                    cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
+                  return sortAsc ? (cmp < 0) : (cmp > 0);
+                });
+      break;
+    }
+    case 2:
+      std::sort(matches.begin(), matches.end(),
+                [sortAsc](const MftFileInfo &a, const MftFileInfo &b) {
+                  if (a.fileSize != b.fileSize)
+                    return sortAsc ? (a.fileSize < b.fileSize)
+                                   : (a.fileSize > b.fileSize);
+                  return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+                });
+      break;
+    case 3:
+      std::sort(matches.begin(), matches.end(),
+                [sortAsc](const MftFileInfo &a, const MftFileInfo &b) {
+                  LONG cmp =
+                      ::CompareFileTime(&a.lastWriteTime, &b.lastWriteTime);
+                  if (cmp != 0)
+                    return sortAsc ? (cmp < 0) : (cmp > 0);
+                  return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+                });
+      break;
+  }
+
+  return pCancelGen == nullptr ||
+         pCancelGen->load(std::memory_order_relaxed) == expectedGen;
 }
 
 void CFileCollector::scan_all() {
@@ -1049,6 +1234,7 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
 
   std::vector<UsnEvent> events;
   std::vector<BYTE> buffer(64 * 1024);
+  bool anyJournalMoved = false;
 
   for (auto &j : journalsCopy) {
     wchar_t volumePath[] = L"\\\\.\\C:";
@@ -1087,6 +1273,7 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         break;
       }
       j.nextUsn = nextUsn;
+      anyJournalMoved = true;
 
       DWORD offset = sizeof(USN);
       while (offset + sizeof(USN_RECORD_V2) <= bytesReturned) {
@@ -1121,6 +1308,10 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
     }
 
     ::CloseHandle(hVolume);
+  }
+
+  if (events.empty() && !anyJournalMoved) {
+    return 0;
   }
 
   size_t applied = 0;
