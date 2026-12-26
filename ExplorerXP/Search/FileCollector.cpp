@@ -479,6 +479,29 @@ bool CFileCollector::EnumerateMftDataRuns(wchar_t driveLetter) {
   buildPathPool(driveLetter, folderMap, startFileIdx);
   if (hasJournal) {
     _journals.push_back(journalState);
+  } else {
+    // NTFS volume without an active USN journal: convert its entries to
+    // path-indexed mode so ReadDirectoryChangesW can maintain them.
+    const size_t totalFiles = _fileList.size();
+    for (size_t i = startFileIdx; i < totalFiles; ++i) {
+      auto &file = _fileList[i];
+      uint64_t frnKey = MakeVolumeFrnKey(file.driveLetter, file.fileId);
+      _frnToIndex.erase(frnKey);
+      if (file.type == FileType::Folder) {
+        auto fIt = _folderFrnToPathId.find(frnKey);
+        if (fIt != _folderFrnToPathId.end()) {
+          if (fIt->second < _paths.size()) {
+            std::wstring folderFull =
+                std::wstring(1, driveLetter) + L":" + _paths[fIt->second];
+            _pathToPathId[NormalizePathKey(folderFull)] = fIt->second;
+          }
+          _folderFrnToPathId.erase(fIt);
+        }
+      }
+      file.fileId = 0;
+      file.parentFileId = 0;
+      _pathToIndex[NormalizePathKey(getFullPathUnlocked(file))] = i;
+    }
   }
   ::CloseHandle(hVolume);
   return true;
@@ -589,10 +612,470 @@ void CFileCollector::clear() {
   _paths.clear();
   _frnToIndex.clear();
   _folderFrnToPathId.clear();
+  _pathToIndex.clear();
+  _pathToPathId.clear();
+  _folderSizes.clear();
+  _indexedDriveSet.clear();
   _journals.clear();
   count = 0;
   m_indexedDrives = 0;
   m_failedDrives = 0;
+}
+
+namespace {
+inline ULONGLONG ComputeSizeOnDisk(ULONGLONG size) noexcept {
+  return (size == 0) ? 0ULL : (((size + 4095ULL) / 4096ULL) * 4096ULL);
+}
+
+inline void ApplySignedDelta(ULONGLONG &target, LONGLONG delta) noexcept {
+  if (delta >= 0) {
+    target += static_cast<ULONGLONG>(delta);
+  } else {
+    ULONGLONG mag = static_cast<ULONGLONG>(-(delta + 1)) + 1ULL;
+    target = (target > mag) ? (target - mag) : 0ULL;
+  }
+}
+}  // namespace
+
+std::wstring CFileCollector::NormalizePathKey(const std::wstring &path) {
+  std::wstring key = path;
+  while (key.size() > 3 && key.back() == L'\\') {
+    key.pop_back();
+  }
+  if (!key.empty()) {
+    ::CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+  }
+  return key;
+}
+
+bool CFileCollector::SplitFullPath(const std::wstring &fullPath,
+                                   wchar_t &driveLetter, std::wstring &relDir,
+                                   std::wstring &name) {
+  std::wstring clean = fullPath;
+  while (clean.size() > 3 && clean.back() == L'\\') {
+    clean.pop_back();
+  }
+  if (clean.size() < 4 || clean[1] != L':' || clean[2] != L'\\') {
+    return false;
+  }
+  driveLetter = static_cast<wchar_t>(::towupper(clean[0]));
+  size_t lastSlash = clean.find_last_of(L'\\');
+  if (lastSlash == std::wstring::npos || lastSlash + 1 >= clean.size()) {
+    return false;
+  }
+  name = clean.substr(lastSlash + 1);
+  if (lastSlash > 2) {
+    relDir = clean.substr(2, lastSlash - 2);
+  } else {
+    relDir.clear();
+  }
+  return true;
+}
+
+bool CFileCollector::isUsnMonitored(wchar_t driveLetter) const {
+  wchar_t up = static_cast<wchar_t>(::towupper(driveLetter));
+  std::shared_lock lock(m_mutex);
+  for (const auto &j : _journals) {
+    if (static_cast<wchar_t>(::towupper(j.driveLetter)) == up) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CFileCollector::isDriveIndexed(wchar_t driveLetter) const {
+  wchar_t up = static_cast<wchar_t>(::towupper(driveLetter));
+  std::shared_lock lock(m_mutex);
+  return _indexedDriveSet.count(up) > 0;
+}
+
+bool CFileCollector::getFolderSize(const std::wstring &fullFolderPath,
+                                   ULONGLONG &outSize,
+                                   ULONGLONG &outSizeOnDisk) const {
+  if (fullFolderPath.empty())
+    return false;
+  std::wstring key = NormalizePathKey(fullFolderPath);
+  std::shared_lock lock(m_mutex);
+  auto it = _folderSizes.find(key);
+  if (it == _folderSizes.end())
+    return false;
+  outSize = it->second.size;
+  outSizeOnDisk = it->second.sizeOnDisk;
+  return true;
+}
+
+void CFileCollector::RebuildFolderSizesUnlocked() {
+  _folderSizes.clear();
+  if (_fileList.empty())
+    return;
+
+  std::vector<FolderSizeInfo> pathDirect(_paths.size());
+  std::vector<wchar_t> pathDrive(_paths.size(), 0);
+  FolderSizeInfo rootDirect[26] = {};
+
+  for (const auto &file : _fileList) {
+    if (file.type == FileType::Folder) {
+      _folderSizes.emplace(NormalizePathKey(getFullPathUnlocked(file)),
+                           FolderSizeInfo{});
+    } else {
+      ULONGLONG sz = file.fileSize;
+      ULONGLONG szDisk = ComputeSizeOnDisk(sz);
+      if (file.pathId > 0 && file.pathId < _paths.size()) {
+        pathDirect[file.pathId].size += sz;
+        pathDirect[file.pathId].sizeOnDisk += szDisk;
+        if (pathDrive[file.pathId] == 0) {
+          pathDrive[file.pathId] = file.driveLetter;
+        }
+      } else {
+        wchar_t up = static_cast<wchar_t>(::towupper(file.driveLetter));
+        if (up >= L'A' && up <= L'Z') {
+          rootDirect[up - L'A'].size += sz;
+          rootDirect[up - L'A'].sizeOnDisk += szDisk;
+        }
+      }
+    }
+  }
+
+  // Roll up direct folder sizes along ancestor chains
+  for (size_t pid = 1; pid < _paths.size(); ++pid) {
+    const auto &direct = pathDirect[pid];
+    if ((direct.size == 0 && direct.sizeOnDisk == 0) || pathDrive[pid] == 0)
+      continue;
+
+    std::wstring cur =
+        NormalizePathKey(std::wstring(1, pathDrive[pid]) + L":" + _paths[pid]);
+    for (;;) {
+      auto &entry = _folderSizes[cur];
+      entry.size += direct.size;
+      entry.sizeOnDisk += direct.sizeOnDisk;
+
+      if (cur.size() <= 3)
+        break;
+      size_t pos = cur.find_last_of(L'\\');
+      if (pos == std::wstring::npos)
+        break;
+      if (pos <= 2) {
+        cur.resize(3);
+      } else {
+        cur.resize(pos);
+      }
+    }
+  }
+
+  for (int d = 0; d < 26; ++d) {
+    if (rootDirect[d].size > 0 || rootDirect[d].sizeOnDisk > 0) {
+      std::wstring rootKey;
+      rootKey.push_back(static_cast<wchar_t>(L'a' + d));
+      rootKey.append(L":\\");
+      auto &entry = _folderSizes[rootKey];
+      entry.size += rootDirect[d].size;
+      entry.sizeOnDisk += rootDirect[d].sizeOnDisk;
+    }
+  }
+}
+
+void CFileCollector::AdjustAncestorFolderSizesUnlocked(
+    const std::wstring &fullPath, LONGLONG deltaSize, LONGLONG deltaSizeOnDisk,
+    bool includeSelf) {
+  if (deltaSize == 0 && deltaSizeOnDisk == 0)
+    return;
+
+  std::wstring cur = NormalizePathKey(fullPath);
+  if (cur.size() < 3 || cur[1] != L':' || cur[2] != L'\\')
+    return;
+
+  if (!includeSelf) {
+    if (cur.size() <= 3)
+      return;
+    size_t pos = cur.find_last_of(L'\\');
+    if (pos == std::wstring::npos)
+      return;
+    if (pos <= 2) {
+      cur.resize(3);
+    } else {
+      cur.resize(pos);
+    }
+  }
+
+  for (;;) {
+    auto &entry = _folderSizes[cur];
+    ApplySignedDelta(entry.size, deltaSize);
+    ApplySignedDelta(entry.sizeOnDisk, deltaSizeOnDisk);
+
+    if (cur.size() <= 3)
+      break;
+    size_t pos = cur.find_last_of(L'\\');
+    if (pos == std::wstring::npos)
+      break;
+    if (pos <= 2) {
+      cur.resize(3);
+    } else {
+      cur.resize(pos);
+    }
+  }
+}
+
+void CFileCollector::RemoveFolderSizeSubtreeUnlocked(
+    const std::wstring &fullFolderPath) {
+  std::wstring key = NormalizePathKey(fullFolderPath);
+  if (key.empty())
+    return;
+
+  auto it = _folderSizes.find(key);
+  if (it != _folderSizes.end()) {
+    ULONGLONG sz = it->second.size;
+    ULONGLONG szDisk = it->second.sizeOnDisk;
+    if (sz > 0 || szDisk > 0) {
+      AdjustAncestorFolderSizesUnlocked(fullFolderPath,
+                                        -static_cast<LONGLONG>(sz),
+                                        -static_cast<LONGLONG>(szDisk), false);
+    }
+  }
+
+  std::wstring prefix = key + L"\\";
+  for (auto fIt = _folderSizes.begin(); fIt != _folderSizes.end();) {
+    if (fIt->first == key ||
+        (fIt->first.size() > prefix.size() &&
+         fIt->first.compare(0, prefix.size(), prefix) == 0)) {
+      fIt = _folderSizes.erase(fIt);
+    } else {
+      ++fIt;
+    }
+  }
+}
+
+void CFileCollector::RenameFolderSizeSubtreeUnlocked(
+    const std::wstring &oldFullFolderPath,
+    const std::wstring &newFullFolderPath, bool parentChanged) {
+  std::wstring oldKey = NormalizePathKey(oldFullFolderPath);
+  std::wstring newKey = NormalizePathKey(newFullFolderPath);
+  if (oldKey.empty() || newKey.empty() || oldKey == newKey)
+    return;
+
+  if (parentChanged) {
+    auto it = _folderSizes.find(oldKey);
+    if (it != _folderSizes.end()) {
+      ULONGLONG sz = it->second.size;
+      ULONGLONG szDisk = it->second.sizeOnDisk;
+      if (sz > 0 || szDisk > 0) {
+        AdjustAncestorFolderSizesUnlocked(oldFullFolderPath,
+                                          -static_cast<LONGLONG>(sz),
+                                          -static_cast<LONGLONG>(szDisk), false);
+        AdjustAncestorFolderSizesUnlocked(newFullFolderPath,
+                                          static_cast<LONGLONG>(sz),
+                                          static_cast<LONGLONG>(szDisk), false);
+      }
+    }
+  }
+
+  std::wstring oldPrefix = oldKey + L"\\";
+  std::vector<std::pair<std::wstring, FolderSizeInfo>> moved;
+  for (auto fIt = _folderSizes.begin(); fIt != _folderSizes.end();) {
+    if (fIt->first == oldKey) {
+      moved.emplace_back(newKey, fIt->second);
+      fIt = _folderSizes.erase(fIt);
+    } else if (fIt->first.size() > oldPrefix.size() &&
+               fIt->first.compare(0, oldPrefix.size(), oldPrefix) == 0) {
+      moved.emplace_back(newKey + fIt->first.substr(oldKey.size()),
+                         fIt->second);
+      fIt = _folderSizes.erase(fIt);
+    } else {
+      ++fIt;
+    }
+  }
+
+  for (auto &kv : moved) {
+    _folderSizes[std::move(kv.first)] = kv.second;
+  }
+}
+
+DWORD CFileCollector::EnsurePathIdUnlocked(wchar_t driveLetter,
+                                           const std::wstring &relPath) {
+  if (_paths.empty()) {
+    _paths.push_back(L"");
+  }
+  if (relPath.empty()) {
+    return 0;
+  }
+  wchar_t up = static_cast<wchar_t>(::towupper(driveLetter));
+  std::wstring fullDir = std::wstring(1, up) + L":" + relPath;
+  std::wstring key = NormalizePathKey(fullDir);
+  auto it = _pathToPathId.find(key);
+  if (it != _pathToPathId.end()) {
+    return it->second;
+  }
+  DWORD newId = static_cast<DWORD>(_paths.size());
+  _paths.push_back(relPath);
+  _pathToPathId[std::move(key)] = newId;
+  return newId;
+}
+
+void CFileCollector::ScanSubtreeFastUnlocked(wchar_t driveLetter,
+                                             const std::wstring &dirPath) {
+  std::wstring cleanDir = dirPath;
+  while (cleanDir.size() > 3 && cleanDir.back() == L'\\') {
+    cleanDir.pop_back();
+  }
+
+  std::wstring searchMask = cleanDir;
+  if (!searchMask.empty() && searchMask.back() != L'\\') {
+    searchMask.push_back(L'\\');
+  }
+  if (searchMask.compare(0, 4, L"\\\\?\\") != 0) {
+    searchMask = L"\\\\?\\" + searchMask;
+  }
+  searchMask += L"*.*";
+
+  WIN32_FIND_DATAW fileData = {};
+  HANDLE hFind = ::FindFirstFileExW(searchMask.c_str(), FindExInfoBasic,
+                                    &fileData, FindExSearchNameMatch, NULL,
+                                    FIND_FIRST_EX_LARGE_FETCH);
+  if (hFind == INVALID_HANDLE_VALUE) {
+    return;
+  }
+
+  std::wstring relPath;
+  if (cleanDir.size() > 3) {
+    relPath = cleanDir.substr(2);
+  }
+  DWORD currentPathId = EnsurePathIdUnlocked(driveLetter, relPath);
+
+  std::vector<std::wstring> subs;
+  do {
+    if (!IsDots(fileData.cFileName)) {
+      const bool bDir = (fileData.dwFileAttributes &
+                         FILE_ATTRIBUTE_DIRECTORY) == FILE_ATTRIBUTE_DIRECTORY;
+      if (fileData.cFileName[0] == L'$') {
+        continue;
+      }
+
+      MftFileInfo info;
+      info.name = fileData.cFileName;
+      info.fileId = 0;
+      info.parentFileId = 0;
+      info.fileSize =
+          bDir ? 0
+               : ((static_cast<ULONGLONG>(fileData.nFileSizeHigh) << 32) |
+                  fileData.nFileSizeLow);
+      info.attributes = fileData.dwFileAttributes;
+      info.type = bDir ? FileType::Folder : FileType::NormalFile;
+      info.driveLetter = driveLetter;
+      info.lastWriteTime = fileData.ftLastWriteTime;
+      info.pathId = currentPathId;
+
+      std::wstring itemFull = getFullPathUnlocked(info);
+      std::wstring itemKey = NormalizePathKey(itemFull);
+      auto existing = _pathToIndex.find(itemKey);
+      if (existing != _pathToIndex.end()) {
+        if (!bDir) {
+          ULONGLONG oldSz = _fileList[existing->second].fileSize;
+          ULONGLONG newSz = info.fileSize;
+          if (newSz != oldSz) {
+            AdjustAncestorFolderSizesUnlocked(
+                itemFull,
+                static_cast<LONGLONG>(newSz) - static_cast<LONGLONG>(oldSz),
+                static_cast<LONGLONG>(ComputeSizeOnDisk(newSz)) -
+                    static_cast<LONGLONG>(ComputeSizeOnDisk(oldSz)),
+                false);
+          }
+        }
+        _fileList[existing->second] = std::move(info);
+      } else {
+        if (bDir) {
+          _folderSizes.emplace(itemKey, FolderSizeInfo{});
+        } else {
+          AdjustAncestorFolderSizesUnlocked(
+              itemFull, static_cast<LONGLONG>(info.fileSize),
+              static_cast<LONGLONG>(ComputeSizeOnDisk(info.fileSize)), false);
+        }
+        size_t newIdx = _fileList.size();
+        _fileList.push_back(std::move(info));
+        _pathToIndex[std::move(itemKey)] = newIdx;
+      }
+
+      if (bDir && ifNotJunctionPoint(fileData.dwFileAttributes)) {
+        subs.emplace_back(fileData.cFileName);
+      }
+    }
+  } while (::FindNextFileW(hFind, &fileData));
+
+  ::FindClose(hFind);
+
+  for (const auto &sub : subs) {
+    std::wstring nextPath = cleanDir;
+    if (!nextPath.empty() && nextPath.back() != L'\\') {
+      nextPath.push_back(L'\\');
+    }
+    nextPath += sub;
+    ScanSubtreeFastUnlocked(driveLetter, nextPath);
+  }
+}
+
+bool CFileCollector::scan_drive_fast(wchar_t driveLetter) {
+  wchar_t up = static_cast<wchar_t>(::towupper(driveLetter));
+  std::wstring root = std::wstring(1, up) + L":\\";
+  if (::GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+
+  std::unique_lock lock(m_mutex);
+  _indexedDriveSet.insert(up);
+  ScanSubtreeFastUnlocked(up, root);
+  count = _fileList.size();
+  return true;
+}
+
+void CFileCollector::remove_drive(wchar_t driveLetter) {
+  wchar_t up = static_cast<wchar_t>(::towupper(driveLetter));
+  wchar_t low = static_cast<wchar_t>(::towlower(driveLetter));
+  std::unique_lock lock(m_mutex);
+
+  _indexedDriveSet.erase(up);
+
+  size_t i = 0;
+  while (i < _fileList.size()) {
+    if (static_cast<wchar_t>(::towupper(_fileList[i].driveLetter)) == up) {
+      RemoveAtIndexUnlocked(i);
+    } else {
+      ++i;
+    }
+  }
+
+  uint64_t drivePrefix = MakeVolumeFrnKey(up, 0);
+  uint64_t driveMask = 0xFFFF000000000000ULL;
+  for (auto it = _folderFrnToPathId.begin(); it != _folderFrnToPathId.end();) {
+    if ((it->first & driveMask) == drivePrefix) {
+      it = _folderFrnToPathId.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (auto it = _pathToPathId.begin(); it != _pathToPathId.end();) {
+    if (!it->first.empty() && it->first[0] == low) {
+      it = _pathToPathId.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (auto it = _folderSizes.begin(); it != _folderSizes.end();) {
+    if (!it->first.empty() && it->first[0] == low) {
+      it = _folderSizes.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  _journals.erase(
+      std::remove_if(_journals.begin(), _journals.end(),
+                     [up](const VolumeJournalState &j) {
+                       return static_cast<wchar_t>(::towupper(j.driveLetter)) ==
+                              up;
+                     }),
+      _journals.end());
+
+  count = _fileList.size();
 }
 
 void CFileCollector::scan_fast(const TCHAR *path, CWnd *pWnd) {
@@ -686,6 +1169,9 @@ void CFileCollector::scan_all_journals() {
 
       if (nDriveType == DRIVE_FIXED || nDriveType == DRIVE_RAMDISK) {
         if (EnumerateMftDataRuns(driveLetter)) {
+          _indexedDriveSet.insert(static_cast<wchar_t>(::towupper(driveLetter)));
+          m_indexedDrives++;
+        } else if (scan_drive_fast(driveLetter)) {
           m_indexedDrives++;
         } else {
           m_failedDrives++;
@@ -695,6 +1181,7 @@ void CFileCollector::scan_all_journals() {
     dwMask <<= 1;
   }
 
+  RebuildFolderSizesUnlocked();
   count = _fileList.size();
 }
 
@@ -1094,28 +1581,323 @@ void CFileCollector::RemoveSubtreeUnlocked(wchar_t driveLetter,
   }
 }
 
+void CFileCollector::RemoveAtIndexUnlocked(size_t idx) {
+  if (idx >= _fileList.size())
+    return;
+
+  if (_fileList[idx].fileId != 0) {
+    uint64_t key =
+        MakeVolumeFrnKey(_fileList[idx].driveLetter, _fileList[idx].fileId);
+    _frnToIndex.erase(key);
+    _folderFrnToPathId.erase(key);
+  } else {
+    _pathToIndex.erase(NormalizePathKey(getFullPathUnlocked(_fileList[idx])));
+  }
+
+  size_t lastIdx = _fileList.size() - 1;
+  if (idx != lastIdx) {
+    _fileList[idx] = std::move(_fileList[lastIdx]);
+    if (_fileList[idx].fileId != 0) {
+      uint64_t movedKey =
+          MakeVolumeFrnKey(_fileList[idx].driveLetter, _fileList[idx].fileId);
+      _frnToIndex[movedKey] = idx;
+    } else {
+      _pathToIndex[NormalizePathKey(getFullPathUnlocked(_fileList[idx]))] = idx;
+    }
+  }
+  _fileList.pop_back();
+  count = _fileList.size();
+}
+
 void CFileCollector::RemoveByKeyUnlocked(uint64_t key) {
   auto it = _frnToIndex.find(key);
   if (it == _frnToIndex.end())
     return;
 
-  size_t idx = it->second;
-  size_t lastIdx = _fileList.size() - 1;
-  if (idx != lastIdx) {
-    _fileList[idx] = std::move(_fileList[lastIdx]);
-    uint64_t movedKey =
-        MakeVolumeFrnKey(_fileList[idx].driveLetter, _fileList[idx].fileId);
-    _frnToIndex[movedKey] = idx;
-  }
-  _fileList.pop_back();
-  _frnToIndex.erase(it);
-  _folderFrnToPathId.erase(key);
-  count = _fileList.size();
+  RemoveAtIndexUnlocked(it->second);
 }
 
-size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
-                                        SearchCategory activeCategory,
-                                        bool &outAffectsQuery) {
+bool CFileCollector::apply_path_added(const std::wstring &fullPath) {
+  wchar_t driveLetter = 0;
+  std::wstring relDir, name;
+  if (!SplitFullPath(fullPath, driveLetter, relDir, name))
+    return false;
+  if (name.empty() || name[0] == L'$')
+    return false;
+  if (isUsnMonitored(driveLetter))
+    return false;
+
+  WIN32_FILE_ATTRIBUTE_DATA fad = {};
+  if (!::GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &fad))
+    return false;
+
+  const bool bDir =
+      (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+  std::unique_lock lock(m_mutex);
+  DWORD pathId = EnsurePathIdUnlocked(driveLetter, relDir);
+
+  MftFileInfo info;
+  info.name = name;
+  info.fileId = 0;
+  info.parentFileId = 0;
+  info.fileSize =
+      bDir ? 0
+           : ((static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) |
+              fad.nFileSizeLow);
+  info.attributes = fad.dwFileAttributes;
+  info.type = bDir ? FileType::Folder : FileType::NormalFile;
+  info.driveLetter = driveLetter;
+  info.lastWriteTime = fad.ftLastWriteTime;
+  info.pathId = pathId;
+
+  std::wstring key = NormalizePathKey(fullPath);
+  auto it = _pathToIndex.find(key);
+  if (it != _pathToIndex.end()) {
+    if (!bDir) {
+      ULONGLONG oldSz = _fileList[it->second].fileSize;
+      ULONGLONG newSz = info.fileSize;
+      if (newSz != oldSz) {
+        AdjustAncestorFolderSizesUnlocked(
+            fullPath,
+            static_cast<LONGLONG>(newSz) - static_cast<LONGLONG>(oldSz),
+            static_cast<LONGLONG>(ComputeSizeOnDisk(newSz)) -
+                static_cast<LONGLONG>(ComputeSizeOnDisk(oldSz)),
+            false);
+      }
+    }
+    _fileList[it->second] = std::move(info);
+  } else {
+    if (bDir) {
+      _folderSizes.emplace(key, FolderSizeInfo{});
+    } else {
+      AdjustAncestorFolderSizesUnlocked(
+          fullPath, static_cast<LONGLONG>(info.fileSize),
+          static_cast<LONGLONG>(ComputeSizeOnDisk(info.fileSize)), false);
+    }
+    size_t newIdx = _fileList.size();
+    _fileList.push_back(std::move(info));
+    _pathToIndex[std::move(key)] = newIdx;
+    count = _fileList.size();
+  }
+
+  if (bDir && ifNotJunctionPoint(fad.dwFileAttributes)) {
+    ScanSubtreeFastUnlocked(driveLetter, fullPath);
+    count = _fileList.size();
+  }
+  return true;
+}
+
+bool CFileCollector::apply_path_removed(const std::wstring &fullPath) {
+  wchar_t driveLetter = 0;
+  std::wstring relDir, name;
+  if (!SplitFullPath(fullPath, driveLetter, relDir, name))
+    return false;
+  if (isUsnMonitored(driveLetter))
+    return false;
+
+  std::wstring key = NormalizePathKey(fullPath);
+  std::wstring relFolder = relDir + L"\\" + name;
+  std::wstring prefixKey = key + L"\\";
+
+  std::unique_lock lock(m_mutex);
+  bool changed = false;
+
+  auto it = _pathToIndex.find(key);
+  bool isDir = false;
+  ULONGLONG removedFileSize = 0;
+  if (it != _pathToIndex.end()) {
+    isDir = (_fileList[it->second].type == FileType::Folder);
+    removedFileSize = _fileList[it->second].fileSize;
+    RemoveAtIndexUnlocked(it->second);
+    changed = true;
+  }
+
+  if (isDir || _pathToPathId.find(key) != _pathToPathId.end()) {
+    RemoveFolderSizeSubtreeUnlocked(fullPath);
+    std::unordered_set<DWORD> removedPathIds;
+    for (auto pIt = _pathToPathId.begin(); pIt != _pathToPathId.end();) {
+      if (pIt->first == key ||
+          (pIt->first.size() > prefixKey.size() &&
+           pIt->first.compare(0, prefixKey.size(), prefixKey) == 0)) {
+        removedPathIds.insert(pIt->second);
+        pIt = _pathToPathId.erase(pIt);
+      } else {
+        ++pIt;
+      }
+    }
+
+    if (!removedPathIds.empty()) {
+      size_t i = 0;
+      while (i < _fileList.size()) {
+        if (_fileList[i].fileId == 0 &&
+            static_cast<wchar_t>(::towupper(_fileList[i].driveLetter)) ==
+                driveLetter &&
+            removedPathIds.count(_fileList[i].pathId) > 0) {
+          RemoveAtIndexUnlocked(i);
+          changed = true;
+        } else {
+          ++i;
+        }
+      }
+    }
+  } else if (changed && removedFileSize > 0) {
+    AdjustAncestorFolderSizesUnlocked(
+        fullPath, -static_cast<LONGLONG>(removedFileSize),
+        -static_cast<LONGLONG>(ComputeSizeOnDisk(removedFileSize)), false);
+  }
+
+  return changed;
+}
+
+bool CFileCollector::apply_path_modified(const std::wstring &fullPath) {
+  wchar_t driveLetter = 0;
+  std::wstring relDir, name;
+  if (!SplitFullPath(fullPath, driveLetter, relDir, name))
+    return false;
+  if (isUsnMonitored(driveLetter))
+    return false;
+
+  WIN32_FILE_ATTRIBUTE_DATA fad = {};
+  if (!::GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &fad))
+    return false;
+
+  std::wstring key = NormalizePathKey(fullPath);
+  std::unique_lock lock(m_mutex);
+  auto it = _pathToIndex.find(key);
+  if (it == _pathToIndex.end())
+    return false;
+
+  MftFileInfo &info = _fileList[it->second];
+  if (info.type == FileType::Folder)
+    return false;
+
+  ULONGLONG newSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) |
+                      fad.nFileSizeLow;
+  if (info.fileSize != newSize ||
+      ::CompareFileTime(&info.lastWriteTime, &fad.ftLastWriteTime) != 0 ||
+      info.attributes != fad.dwFileAttributes) {
+    if (info.fileSize != newSize) {
+      ULONGLONG oldSize = info.fileSize;
+      AdjustAncestorFolderSizesUnlocked(
+          fullPath,
+          static_cast<LONGLONG>(newSize) - static_cast<LONGLONG>(oldSize),
+          static_cast<LONGLONG>(ComputeSizeOnDisk(newSize)) -
+              static_cast<LONGLONG>(ComputeSizeOnDisk(oldSize)),
+          false);
+    }
+    info.fileSize = newSize;
+    info.lastWriteTime = fad.ftLastWriteTime;
+    info.attributes = fad.dwFileAttributes;
+    return true;
+  }
+  return false;
+}
+
+bool CFileCollector::apply_path_renamed(const std::wstring &oldFullPath,
+                                        const std::wstring &newFullPath) {
+  wchar_t oldDrive = 0, newDrive = 0;
+  std::wstring oldRelDir, oldName, newRelDir, newName;
+  if (!SplitFullPath(oldFullPath, oldDrive, oldRelDir, oldName) ||
+      !SplitFullPath(newFullPath, newDrive, newRelDir, newName)) {
+    return false;
+  }
+  if (isUsnMonitored(newDrive))
+    return false;
+
+  std::wstring oldKey = NormalizePathKey(oldFullPath);
+  std::wstring newKey = NormalizePathKey(newFullPath);
+
+  std::unique_lock lock(m_mutex);
+  auto it = _pathToIndex.find(oldKey);
+  if (it == _pathToIndex.end()) {
+    lock.unlock();
+    return apply_path_added(newFullPath);
+  }
+
+  size_t idx = it->second;
+  MftFileInfo &info = _fileList[idx];
+  const bool isDir = (info.type == FileType::Folder);
+  const DWORD oldPathId = info.pathId;
+  const ULONGLONG fileSz = info.fileSize;
+
+  DWORD newPathId = EnsurePathIdUnlocked(newDrive, newRelDir);
+  const bool parentChanged = (oldDrive != newDrive || oldPathId != newPathId);
+  _pathToIndex.erase(it);
+  info.driveLetter = newDrive;
+  info.name = newName;
+  info.pathId = newPathId;
+  _pathToIndex[newKey] = idx;
+
+  if (isDir) {
+    RenameFolderSizeSubtreeUnlocked(oldFullPath, newFullPath, parentChanged);
+    std::wstring oldRelFolder = oldRelDir + L"\\" + oldName;
+    std::wstring newRelFolder = newRelDir + L"\\" + newName;
+    std::wstring oldPrefixKey = oldKey + L"\\";
+    std::unordered_set<DWORD> updatedPathIds;
+    std::vector<std::pair<std::wstring, DWORD>> reinsert;
+
+    for (auto pIt = _pathToPathId.begin(); pIt != _pathToPathId.end();) {
+      DWORD pid = pIt->second;
+      if (pIt->first == oldKey) {
+        if (pid < _paths.size()) {
+          _paths[pid] = newRelFolder;
+        }
+        updatedPathIds.insert(pid);
+        reinsert.emplace_back(newKey, pid);
+        pIt = _pathToPathId.erase(pIt);
+      } else if (pIt->first.size() > oldPrefixKey.size() &&
+                 pIt->first.compare(0, oldPrefixKey.size(), oldPrefixKey) ==
+                     0) {
+        if (pid < _paths.size() &&
+            _paths[pid].size() >= oldRelFolder.size()) {
+          _paths[pid] = newRelFolder + _paths[pid].substr(oldRelFolder.size());
+        }
+        std::wstring updatedKey = newKey + pIt->first.substr(oldKey.size());
+        updatedPathIds.insert(pid);
+        reinsert.emplace_back(std::move(updatedKey), pid);
+        pIt = _pathToPathId.erase(pIt);
+      } else {
+        ++pIt;
+      }
+    }
+
+    for (auto &kv : reinsert) {
+      _pathToPathId[std::move(kv.first)] = kv.second;
+    }
+
+    if (!updatedPathIds.empty()) {
+      for (auto pIt = _pathToIndex.begin(); pIt != _pathToIndex.end();) {
+        if (pIt->first.size() > oldPrefixKey.size() &&
+            pIt->first.compare(0, oldPrefixKey.size(), oldPrefixKey) == 0) {
+          pIt = _pathToIndex.erase(pIt);
+        } else {
+          ++pIt;
+        }
+      }
+      for (size_t i = 0; i < _fileList.size(); ++i) {
+        if (_fileList[i].fileId == 0 &&
+            updatedPathIds.count(_fileList[i].pathId) > 0) {
+          _pathToIndex[NormalizePathKey(getFullPathUnlocked(_fileList[i]))] = i;
+        }
+      }
+    }
+  } else if (parentChanged && fileSz > 0) {
+    ULONGLONG szDisk = ComputeSizeOnDisk(fileSz);
+    AdjustAncestorFolderSizesUnlocked(oldFullPath,
+                                      -static_cast<LONGLONG>(fileSz),
+                                      -static_cast<LONGLONG>(szDisk), false);
+    AdjustAncestorFolderSizesUnlocked(newFullPath,
+                                      static_cast<LONGLONG>(fileSz),
+                                      static_cast<LONGLONG>(szDisk), false);
+  }
+
+  return true;
+}
+
+size_t CFileCollector::poll_usn_changes(
+    const std::wstring &activeQuery, SearchCategory activeCategory,
+    bool &outAffectsQuery, std::vector<FsChangeEvent> *pOutFsChanges) {
   outAffectsQuery = false;
 
   struct UsnEvent {
@@ -1256,21 +2038,35 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
     if (ev.reason & USN_REASON_FILE_DELETE) {
       auto it = _frnToIndex.find(key);
       if (it != _frnToIndex.end()) {
+        std::wstring deletedFull = getFullPathUnlocked(_fileList[it->second]);
+        ULONGLONG deletedSize = _fileList[it->second].fileSize;
+        bool wasDir = (_fileList[it->second].type == FileType::Folder) || isDir;
         if (matchesActive(_fileList[it->second])) {
           outAffectsQuery = true;
         }
         std::wstring deletedDirRelPath;
-        if (isDir) {
+        if (wasDir) {
           auto fIt = _folderFrnToPathId.find(key);
           if (fIt != _folderFrnToPathId.end() && fIt->second < _paths.size()) {
             deletedDirRelPath = _paths[fIt->second];
           }
         }
         RemoveByKeyUnlocked(key);
-        if (!deletedDirRelPath.empty()) {
-          RemoveSubtreeUnlocked(ev.driveLetter, deletedDirRelPath);
-          if (hasActiveFilter)
-            outAffectsQuery = true;
+        if (wasDir) {
+          RemoveFolderSizeSubtreeUnlocked(deletedFull);
+          if (!deletedDirRelPath.empty()) {
+            RemoveSubtreeUnlocked(ev.driveLetter, deletedDirRelPath);
+            if (hasActiveFilter)
+              outAffectsQuery = true;
+          }
+        } else if (deletedSize > 0) {
+          AdjustAncestorFolderSizesUnlocked(
+              deletedFull, -static_cast<LONGLONG>(deletedSize),
+              -static_cast<LONGLONG>(ComputeSizeOnDisk(deletedSize)), false);
+        }
+        if (pOutFsChanges && !deletedFull.empty()) {
+          pOutFsChanges->push_back(
+              {FsChangeEvent::Type::Removed, std::move(deletedFull), {}});
         }
         applied++;
       }
@@ -1295,11 +2091,14 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
       if (isSystemOrRecycled) {
         auto it = _frnToIndex.find(key);
         if (it != _frnToIndex.end()) {
+          std::wstring removedFull = getFullPathUnlocked(_fileList[it->second]);
+          ULONGLONG removedSize = _fileList[it->second].fileSize;
+          bool wasDir = (_fileList[it->second].type == FileType::Folder) || isDir;
           if (matchesActive(_fileList[it->second])) {
             outAffectsQuery = true;
           }
           std::wstring removedDirRelPath;
-          if (isDir) {
+          if (wasDir) {
             auto fIt = _folderFrnToPathId.find(key);
             if (fIt != _folderFrnToPathId.end() &&
                 fIt->second < _paths.size()) {
@@ -1307,10 +2106,21 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
             }
           }
           RemoveByKeyUnlocked(key);
-          if (!removedDirRelPath.empty()) {
-            RemoveSubtreeUnlocked(ev.driveLetter, removedDirRelPath);
-            if (hasActiveFilter)
-              outAffectsQuery = true;
+          if (wasDir) {
+            RemoveFolderSizeSubtreeUnlocked(removedFull);
+            if (!removedDirRelPath.empty()) {
+              RemoveSubtreeUnlocked(ev.driveLetter, removedDirRelPath);
+              if (hasActiveFilter)
+                outAffectsQuery = true;
+            }
+          } else if (removedSize > 0) {
+            AdjustAncestorFolderSizesUnlocked(
+                removedFull, -static_cast<LONGLONG>(removedSize),
+                -static_cast<LONGLONG>(ComputeSizeOnDisk(removedSize)), false);
+          }
+          if (pOutFsChanges && !removedFull.empty()) {
+            pOutFsChanges->push_back(
+                {FsChangeEvent::Type::Removed, std::move(removedFull), {}});
           }
           applied++;
         }
@@ -1320,6 +2130,9 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
       auto it = _frnToIndex.find(key);
       if (it != _frnToIndex.end()) {
         MftFileInfo &info = _fileList[it->second];
+        std::wstring oldFull = getFullPathUnlocked(info);
+        DWORD oldPathId = info.pathId;
+        ULONGLONG oldSize = info.fileSize;
         if (matchesActive(info)) {
           outAffectsQuery = true;
         }
@@ -1339,10 +2152,11 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         info.type = isDir ? FileType::Folder : FileType::NormalFile;
         info.lastWriteTime = ev.timestamp;
 
+        std::wstring newFull = getFullPathUnlocked(info);
+
         if (!isDir) {
           WIN32_FILE_ATTRIBUTE_DATA fad = {};
-          std::wstring full = getFullPathUnlocked(info);
-          if (::GetFileAttributesExW(full.c_str(), GetFileExInfoStandard,
+          if (::GetFileAttributesExW(newFull.c_str(), GetFileExInfoStandard,
                                      &fad)) {
             info.fileSize =
                 (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) |
@@ -1356,6 +2170,8 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         }
 
         if (isDir) {
+          RenameFolderSizeSubtreeUnlocked(oldFull, newFull,
+                                          oldPathId != parentPathId);
           std::wstring newRelPath;
           if (parentPathId < _paths.size() && !_paths[parentPathId].empty()) {
             newRelPath = _paths[parentPathId];
@@ -1372,6 +2188,46 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
             EnsureFolderPathIdUnlocked(ev.driveLetter, ev.frn, ev.parentFrn,
                                        ev.name);
           }
+        } else {
+          if (oldPathId != parentPathId) {
+            if (oldSize > 0) {
+              AdjustAncestorFolderSizesUnlocked(
+                  oldFull, -static_cast<LONGLONG>(oldSize),
+                  -static_cast<LONGLONG>(ComputeSizeOnDisk(oldSize)), false);
+            }
+            if (info.fileSize > 0) {
+              AdjustAncestorFolderSizesUnlocked(
+                  newFull, static_cast<LONGLONG>(info.fileSize),
+                  static_cast<LONGLONG>(ComputeSizeOnDisk(info.fileSize)),
+                  false);
+            }
+          } else if (info.fileSize != oldSize) {
+            AdjustAncestorFolderSizesUnlocked(
+                newFull,
+                static_cast<LONGLONG>(info.fileSize) -
+                    static_cast<LONGLONG>(oldSize),
+                static_cast<LONGLONG>(ComputeSizeOnDisk(info.fileSize)) -
+                    static_cast<LONGLONG>(ComputeSizeOnDisk(oldSize)),
+                false);
+          }
+        }
+
+        if (pOutFsChanges && !newFull.empty()) {
+          if (!oldFull.empty() && oldFull != newFull) {
+            if (oldPathId == parentPathId) {
+              pOutFsChanges->push_back({FsChangeEvent::Type::Renamed,
+                                        std::move(oldFull),
+                                        std::move(newFull)});
+            } else {
+              pOutFsChanges->push_back(
+                  {FsChangeEvent::Type::Removed, std::move(oldFull), {}});
+              pOutFsChanges->push_back(
+                  {FsChangeEvent::Type::Added, std::move(newFull), {}});
+            }
+          } else {
+            pOutFsChanges->push_back(
+                {FsChangeEvent::Type::Modified, std::move(newFull), {}});
+          }
         }
         applied++;
       } else {
@@ -1386,17 +2242,24 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         info.lastWriteTime = ev.timestamp;
         info.pathId = parentPathId;
 
+        std::wstring addedFull = getFullPathUnlocked(info);
+
         if (!isDir) {
           WIN32_FILE_ATTRIBUTE_DATA fad = {};
-          std::wstring full = getFullPathUnlocked(info);
-          if (::GetFileAttributesExW(full.c_str(), GetFileExInfoStandard,
+          if (::GetFileAttributesExW(addedFull.c_str(), GetFileExInfoStandard,
                                      &fad)) {
             info.fileSize =
                 (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) |
                 fad.nFileSizeLow;
             info.lastWriteTime = fad.ftLastWriteTime;
           }
+          if (info.fileSize > 0) {
+            AdjustAncestorFolderSizesUnlocked(
+                addedFull, static_cast<LONGLONG>(info.fileSize),
+                static_cast<LONGLONG>(ComputeSizeOnDisk(info.fileSize)), false);
+          }
         } else {
+          _folderSizes.emplace(NormalizePathKey(addedFull), FolderSizeInfo{});
           EnsureFolderPathIdUnlocked(ev.driveLetter, ev.frn, ev.parentFrn,
                                      ev.name);
         }
@@ -1409,6 +2272,10 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
         _fileList.push_back(std::move(info));
         _frnToIndex[key] = newIdx;
         count = _fileList.size();
+        if (pOutFsChanges && !addedFull.empty()) {
+          pOutFsChanges->push_back(
+              {FsChangeEvent::Type::Added, std::move(addedFull), {}});
+        }
         applied++;
       }
       continue;
@@ -1432,10 +2299,24 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
             if (info.fileSize != newSize ||
                 ::CompareFileTime(&info.lastWriteTime, &fad.ftLastWriteTime) !=
                     0) {
+              if (info.fileSize != newSize) {
+                ULONGLONG oldSize = info.fileSize;
+                AdjustAncestorFolderSizesUnlocked(
+                    full,
+                    static_cast<LONGLONG>(newSize) -
+                        static_cast<LONGLONG>(oldSize),
+                    static_cast<LONGLONG>(ComputeSizeOnDisk(newSize)) -
+                        static_cast<LONGLONG>(ComputeSizeOnDisk(oldSize)),
+                    false);
+              }
               info.fileSize = newSize;
               info.lastWriteTime = fad.ftLastWriteTime;
               if (matchesActive(info)) {
                 outAffectsQuery = true;
+              }
+              if (pOutFsChanges && !full.empty()) {
+                pOutFsChanges->push_back(
+                    {FsChangeEvent::Type::Modified, std::move(full), {}});
               }
               applied++;
             }

@@ -58,7 +58,8 @@ public:
 	afx_msg LRESULT OnShellNotify (WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnNotifyRBinDir (WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnWmOpenFromShell(WPARAM, LPARAM lParam);
-	afx_msg LRESULT OnChangeDesktop (WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnIndexReady (WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnUsnChanges (WPARAM wParam, LPARAM lParam);
 	afx_msg void OnActivateApp(BOOL bActive, DWORD hTask);
 // Implementation
 public:
@@ -153,7 +154,6 @@ public:  // control bar embedded members
 	HWND m_hNextClipboardViewer;
     BOOL m_bCallingSetClipboardViewer;
 	bool  m_bEmptyRecycle;	
-	DWORD	m_ShellNotifyHandle;
 public:
 	afx_msg void OnUpdateViewTabsontop(CCmdUI *pCmdUI);
 	afx_msg void OnViewTabsontop();

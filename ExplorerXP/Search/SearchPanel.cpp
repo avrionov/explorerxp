@@ -13,10 +13,13 @@
 #include "stdafx.h"
 #include "SearchPanel.h"
 #include "SearchQuery.h"
+#include "DirSize.h"
 #include "ExplorerXPView.h"
 #include "InOut.h"
 #include "ShellContextMenu.h"
 #include "TextUtil.h"
+
+extern CDirSize dirs;
 
 #include <algorithm>
 #include <chrono>
@@ -132,13 +135,10 @@ BOOL CSearchDropTarget::OnDrop(CWnd* /*pWnd*/, COleDataObject* pDataObject,
 
 CSearchPanel::CSearchPanel()
     : m_nDropHiliteItem(-1),
-      m_pCollector(std::make_shared<CFileCollector>()),
       m_pAlive(std::make_shared<std::atomic<bool>>(true)),
       m_pSearchGen(std::make_shared<std::atomic<uint64_t>>(0)),
       m_bHasPendingSearch(false),
       m_bStopSearchThread(false),
-      m_bStopWatcher(false),
-      m_ActiveCategory(SearchCategory::Everything),
       m_bScanning(false),
       m_bHasScanned(false),
       m_nSortCol(0),
@@ -152,7 +152,6 @@ CSearchPanel::~CSearchPanel() {
     m_pAlive->store(false);
   }
   StopSearchWorker();
-  StopUsnWatcher();
 }
 
 BEGIN_MESSAGE_MAP(CSearchPanel, CWnd)
@@ -164,6 +163,7 @@ BEGIN_MESSAGE_MAP(CSearchPanel, CWnd)
   ON_EN_CHANGE(IDC_SEARCH_EDIT, OnEnChangeSearch)
   ON_BN_CLICKED(IDC_SEARCH_CLEAR, OnClearSearch)
   ON_CBN_SELCHANGE(IDC_SEARCH_CATEGORY, OnCategoryChanged)
+  ON_MESSAGE(WM_SEARCH_SCAN_STARTED, OnScanStarted)
   ON_MESSAGE(WM_SEARCH_SCAN_DONE, OnScanDone)
   ON_MESSAGE(WM_SEARCH_INDEX_UPDATED, OnIndexUpdated)
   ON_MESSAGE(WM_SEARCH_RESULTS_READY, OnSearchResultsReady)
@@ -256,6 +256,22 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
 
   m_DropTarget.Register(this, &m_List);
 
+  dirs.SetSearchPanelWnd(GetSafeHwnd());
+  if (dirs.HasIndexed()) {
+    m_pCollector = dirs.GetFileCollector();
+    m_bHasScanned = true;
+    m_bScanning = false;
+    if (m_pCollector && m_pCollector->getCount() > 0) {
+      CString msg;
+      msg.Format(_T("%s indexed"),
+                 static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())));
+      UpdateStatus(msg);
+    }
+  } else if (dirs.IsIndexing()) {
+    m_bScanning = true;
+    UpdateStatus(_T("Indexing..."));
+  }
+
   CRect rc;
   GetClientRect(rc);
   LayoutControls(rc.Width(), rc.Height());
@@ -264,6 +280,7 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
 }
 
 void CSearchPanel::OnDestroy() {
+  dirs.SetSearchPanelWnd(NULL);
   if (m_pSearchGen) {
     ++(*m_pSearchGen);
   }
@@ -271,7 +288,6 @@ void CSearchPanel::OnDestroy() {
     m_pAlive->store(false);
   }
   StopSearchWorker();
-  StopUsnWatcher();
   KillTimer(TIMER_SEARCH_DEBOUNCE);
   KillTimer(TIMER_BG_REFRESH);
   m_DropTarget.Revoke();
@@ -370,55 +386,31 @@ void CSearchPanel::FocusSearchEdit() {
 }
 
 void CSearchPanel::EnsureScanned() {
+  if (dirs.HasIndexed()) {
+    m_pCollector = dirs.GetFileCollector();
+    m_bHasScanned = true;
+    m_bScanning = false;
+    CString query;
+    if (::IsWindow(m_SearchEdit.GetSafeHwnd())) {
+      m_SearchEdit.GetWindowText(query);
+    }
+    query.Trim();
+    if (query.IsEmpty() && GetSelectedCategory() == SearchCategory::Everything &&
+        m_pCollector) {
+      CString msg;
+      msg.Format(_T("%s indexed"),
+                 static_cast<LPCTSTR>(FormatCountWithCommas(m_pCollector->getCount())));
+      UpdateStatus(msg);
+    }
+    return;
+  }
+  if (dirs.IsIndexing()) {
+    m_bScanning = true;
+    UpdateStatus(_T("Indexing..."));
+    return;
+  }
   if (!m_bHasScanned && !m_bScanning) {
     StartScan();
-  }
-}
-
-void CSearchPanel::StartUsnWatcher() {
-  StopUsnWatcher();
-  if (!m_pCollector || m_pCollector->getIndexedDriveCount() == 0)
-    return;
-
-  m_bStopWatcher.store(false);
-  HWND hWnd = GetSafeHwnd();
-  auto alive = m_pAlive;
-  CFileCollector* pCollector = m_pCollector.get();
-
-  m_WatcherThread = std::thread([this, pCollector, hWnd, alive]() {
-    while (!m_bStopWatcher.load() && alive->load()) {
-      for (int step = 0; step < 10; ++step) {
-        if (m_bStopWatcher.load() || !alive->load())
-          return;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      }
-
-      if (m_bStopWatcher.load() || !alive->load())
-        return;
-
-      std::wstring activeQuery;
-      SearchCategory activeCategory = SearchCategory::Everything;
-      {
-        std::lock_guard<std::mutex> lock(m_QueryMutex);
-        activeQuery = m_ActiveQuery;
-        activeCategory = m_ActiveCategory;
-      }
-
-      bool affectsQuery = false;
-      size_t changes =
-          pCollector->poll_usn_changes(activeQuery, activeCategory, affectsQuery);
-      if (changes > 0 && affectsQuery && alive->load() && ::IsWindow(hWnd)) {
-        ::PostMessage(hWnd, WM_SEARCH_INDEX_UPDATED,
-                      static_cast<WPARAM>(changes), 0);
-      }
-    }
-  });
-}
-
-void CSearchPanel::StopUsnWatcher() {
-  m_bStopWatcher.store(true);
-  if (m_WatcherThread.joinable()) {
-    m_WatcherThread.join();
   }
 }
 
@@ -426,7 +418,12 @@ void CSearchPanel::StartScan() {
   if (m_bScanning)
     return;
 
-  StopUsnWatcher();
+  if (dirs.IsIndexing()) {
+    m_bScanning = true;
+    UpdateStatus(_T("Indexing..."));
+    return;
+  }
+
   if (m_pSearchGen) {
     ++(*m_pSearchGen);
   }
@@ -437,51 +434,25 @@ void CSearchPanel::StartScan() {
   }
   UpdateStatus(_T("Indexing..."));
 
-  HWND hWnd = GetSafeHwnd();
-  auto alive = m_pAlive;
-
-  std::thread([hWnd, alive]() {
-    auto t0 = std::chrono::steady_clock::now();
-    auto pCollector = std::make_unique<CFileCollector>();
-    pCollector->scan_all();
-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - t0)
-                         .count();
-    CString span;
-    span.Format(_T("%.2f"), elapsedMs / 1000.0);
-
-    if (!alive->load())
-      return;
-
-    auto* pResult = new std::pair<std::unique_ptr<CFileCollector>, CString>(
-        std::move(pCollector), span);
-    if (!::PostMessage(hWnd, WM_SEARCH_SCAN_DONE, 0,
-                       reinterpret_cast<LPARAM>(pResult))) {
-      delete pResult;
-    }
-  }).detach();
+  dirs.StartIndexScan();
 }
 
-LRESULT CSearchPanel::OnScanDone(WPARAM /*wParam*/, LPARAM lParam) {
-  std::unique_ptr<std::pair<std::unique_ptr<CFileCollector>, CString>> pResult(
-      reinterpret_cast<std::pair<std::unique_ptr<CFileCollector>, CString>*>(
-          lParam));
+LRESULT CSearchPanel::OnScanStarted(WPARAM /*wParam*/, LPARAM /*lParam*/) {
+  m_bScanning = true;
+  UpdateStatus(_T("Indexing..."));
+  return 0;
+}
 
+LRESULT CSearchPanel::OnScanDone(WPARAM /*wParam*/, LPARAM /*lParam*/) {
   m_bScanning = false;
   m_bHasScanned = true;
-
-  if (pResult && pResult->first) {
-    m_pCollector = std::shared_ptr<CFileCollector>(std::move(pResult->first));
-    m_ScanSpan = pResult->second;
-  }
+  m_pCollector = dirs.GetFileCollector();
 
   if (!m_pCollector || (m_pCollector->getCount() == 0 &&
                         m_pCollector->getFailedDriveCount() > 0)) {
     UpdateStatus(_T("Admin required"));
     return 0;
   }
-
-  StartUsnWatcher();
 
   CString query;
   if (::IsWindow(m_SearchEdit.GetSafeHwnd())) {
@@ -645,10 +616,20 @@ void CSearchPanel::StopSearchWorker() {
 
 void CSearchPanel::RunSearch(bool /*bShowWaitCursor*/) {
   if (!m_bHasScanned) {
-    if (!m_bScanning) {
+    if (dirs.HasIndexed()) {
+      m_pCollector = dirs.GetFileCollector();
+      m_bHasScanned = true;
+      m_bScanning = false;
+    } else if (dirs.IsIndexing()) {
+      m_bScanning = true;
+      UpdateStatus(_T("Indexing..."));
+      return;
+    } else if (!m_bScanning) {
       StartScan();
+      return;
+    } else {
+      return;
     }
-    return;
   }
 
   if (m_bScanning)
@@ -662,13 +643,15 @@ void CSearchPanel::RunSearch(bool /*bShowWaitCursor*/) {
 
   SearchCategory category = GetSelectedCategory();
   SearchQuery(static_cast<LPCWSTR>(query)).extractHighlightTerms(m_HighlightTerms);
-  {
-    std::lock_guard<std::mutex> lock(m_QueryMutex);
-    m_ActiveQuery = static_cast<LPCWSTR>(query);
-    m_ActiveCategory = category;
-  }
+  dirs.SetActiveSearchFilter(static_cast<LPCWSTR>(query), category);
 
   const uint64_t gen = ++(*m_pSearchGen);
+
+  if (!m_pCollector) {
+    m_pCollector = dirs.GetFileCollector();
+  }
+  if (!m_pCollector)
+    return;
 
   if (query.IsEmpty() && category == SearchCategory::Everything) {
     m_Matches.clear();

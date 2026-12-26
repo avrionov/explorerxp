@@ -45,6 +45,13 @@
 #define WM_EXP_HARDUPDATE	  (WM_USER + 509) // reload all folders;
 #define WM_EXP_SETSTATE	      (WM_USER + 510) // set state - for folders only
 #define WM_EXP_SAVETABS		  (WM_USER + 511) // set state - for folders only 
+#define WM_EXP_INDEX_READY    (WM_USER + 512) // unified FileCollector scan completed
+#define WM_EXP_USN_CHANGES    (WM_USER + 513) // batched USN FsChangeEvent vector for UI thread
+
+#define WM_SEARCH_SCAN_DONE     (WM_APP + 107)
+#define WM_SEARCH_INDEX_UPDATED (WM_APP + 108)
+#define WM_SEARCH_RESULTS_READY (WM_APP + 109)
+#define WM_SEARCH_SCAN_STARTED  (WM_APP + 110)
 
 #define WM_REN_VALUECNAGED    (WM_USER + 1000) // send from multi_rename children to the parent
 

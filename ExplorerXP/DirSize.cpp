@@ -19,6 +19,9 @@
 #include "fast_array.h"
 #include "SimpleFile.h"
 
+#include <chrono>
+#include <dbt.h>
+
 #ifdef _DEBUG
 #undef THIS_FILE
 static char THIS_FILE[]=__FILE__;
@@ -33,7 +36,7 @@ CDirSize::CDirSize()
 
 CDirSize::~CDirSize()
 {
-	
+	Stop();
 }
 
 void GetFolder (fast_array <WIN32_FIND_DATA> &array, const TCHAR *path)
@@ -335,6 +338,13 @@ bool CDirSize::GetSizeLight (const TCHAR *folder, const TCHAR *file, ULONGLONG &
 	SureBackSlash (path);
 	
 	path += file;
+
+	if (auto pCollector = GetFileCollector())
+	{
+		if (pCollector->getFolderSize(static_cast<LPCWSTR>(path), size, sizeondisk))
+			return true;
+	}
+
 	CDirInfo dirinfo;
 
 	if (GetDirInfoLock(path, dirinfo))
@@ -357,6 +367,12 @@ bool CDirSize::GetSize (const TCHAR *folder, const TCHAR *file, ULONGLONG &size,
 	SureBackSlash (path);
 	
 	path += file;
+
+	if (auto pCollector = GetFileCollector())
+	{
+		if (pCollector->getFolderSize(static_cast<LPCWSTR>(path), size, sizeondisk))
+			return true;
+	}
 	
 	CDirInfo dirinfo;
 
@@ -382,6 +398,12 @@ bool CDirSize::GetSizeLight (const TCHAR *folder, ULONGLONG &size, ULONGLONG &si
 {
 	CString path = folder;
 	RemoveBackSlash (path);
+
+	if (auto pCollector = GetFileCollector())
+	{
+		if (pCollector->getFolderSize(static_cast<LPCWSTR>(path), size, sizeOnDisk))
+			return true;
+	}
 	
 	CDirInfo dirinfo;
 
@@ -429,39 +451,423 @@ void CDirSize::DeleteWindow (HWND  hWnd)
 }
 
 
-void CDirSize::Start ()
-{	
-	CDriveArray ar;
-	GetDrives (ar);
-	for (unsigned int i = 0; i < ar.size (); i++)
+void CDirSize::Start (HWND hMainWnd)
+{
+	m_bStopping.store(false);
 	{
-		bool bFlopy = false;
-		CString type = ar[i].m_Type;
-		type.MakeLower ();
-
-		if (type.Find (_T("floppy")) != -1)
-			bFlopy = true;		
-
-		if (!bFlopy && (ar[i].m_nType == DRIVE_FIXED || ar[i].m_nType == DRIVE_REMOVABLE))
-		{
-			CDirSizeChangeHandler *pHandler = new CDirSizeChangeHandler (this, ar[i].m_Path);
-			m_Watcher.WatchDirectory (ar[i].m_Path, 
-									  FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_DIR_NAME, 
-									  pHandler, 
-									  TRUE);
-		
-			m_Handlers.push_back (pHandler);
-		}		
+		std::lock_guard<std::mutex> lock(m_CollectorMutex);
+		m_hMainWnd = hMainWnd;
 	}
+	StartIndexScan();
 }
 
 void CDirSize::Stop ()
 {
+	m_bStopping.store(true);
+	StopUsnWatcher();
+	if (m_ScanThread.joinable()) {
+		m_ScanThread.join();
+	}
+	UnwatchAllNonUsnDrives();
+	{
+		std::lock_guard<std::mutex> lock(m_CollectorMutex);
+		m_hSearchPanelWnd = NULL;
+		m_hMainWnd = NULL;
+	}
+}
+
+void CDirSize::StartIndexScan ()
+{
+	HWND hMainWnd = NULL;
+	HWND hSearchWnd = NULL;
+	{
+		std::lock_guard<std::mutex> lock(m_CollectorMutex);
+		if (m_bIndexing || m_bStopping.load())
+			return;
+		m_bIndexing = true;
+		hMainWnd = m_hMainWnd;
+		hSearchWnd = m_hSearchPanelWnd;
+	}
+
+	if (hSearchWnd && ::IsWindow(hSearchWnd)) {
+		::PostMessage(hSearchWnd, WM_SEARCH_SCAN_STARTED, 0, 0);
+	}
+
+	if (m_ScanThread.joinable()) {
+		m_ScanThread.join();
+	}
+
+	m_ScanThread = std::thread([this, hMainWnd]() {
+		auto pCollector = std::make_shared<CFileCollector>();
+		pCollector->scan_all();
+
+		if (m_bStopping.load()) {
+			std::lock_guard<std::mutex> lock(m_CollectorMutex);
+			m_bIndexing = false;
+			return;
+		}
+
+		if (hMainWnd && ::IsWindow(hMainWnd)) {
+			auto* pPayload = new std::shared_ptr<CFileCollector>(std::move(pCollector));
+			if (!::PostMessage(hMainWnd, WM_EXP_INDEX_READY, 0,
+			                   reinterpret_cast<LPARAM>(pPayload))) {
+				delete pPayload;
+				std::lock_guard<std::mutex> lock(m_CollectorMutex);
+				m_bIndexing = false;
+			}
+		} else {
+			OnIndexScanComplete(std::move(pCollector));
+		}
+	});
+}
+
+void CDirSize::OnIndexScanComplete (std::shared_ptr<CFileCollector> pCollector)
+{
+	if (m_bStopping.load())
+		return;
+
+	StopUsnWatcher();
+	UnwatchAllNonUsnDrives();
+
+	HWND hSearchWnd = NULL;
+	{
+		std::lock_guard<std::mutex> lock(m_CollectorMutex);
+		m_pCollector = std::move(pCollector);
+		m_bIndexing = false;
+		m_bHasIndexed = true;
+		hSearchWnd = m_hSearchPanelWnd;
+	}
+
+	// Prune any queued legacy Cycler walks for drives now served by the index
+	if (auto pActive = GetFileCollector()) {
+		CGuard guard(m_StackLock);
+		m_Stack.erase(
+		    std::remove_if(m_Stack.begin(), m_Stack.end(),
+		                   [&pActive](const CDirStackEl& el) {
+			                   return !el.m_Path.IsEmpty() &&
+			                          pActive->isDriveIndexed(el.m_Path[0]);
+		                   }),
+		    m_Stack.end());
+	}
+
+	AttachNonUsnWatchers();
+	StartUsnWatcher();
+
+	// Refresh open views so folder sizes populate immediately from the index
+	Notify(WM_EXP_HARDUPDATE, 0, 0);
+
+	if (hSearchWnd && ::IsWindow(hSearchWnd)) {
+		::PostMessage(hSearchWnd, WM_SEARCH_SCAN_DONE, 0, 0);
+	}
+}
+
+void CDirSize::UnwatchAllNonUsnDrives ()
+{
 	m_Watcher.UnwatchAllDirectories();
-	for (unsigned int i = 0; i < m_Handlers.size (); i++)
-	{		
-		//if (GetDriveType (m_Handlers[i]->m_Path) == DRIVE_FIXED || GetDriveType (m_Handlers[i]->m_Path) == DRIVE_REMOVABLE)	
+	for (unsigned int i = 0; i < m_Handlers.size(); i++) {
 		delete m_Handlers[i];
+	}
+	m_Handlers.clear();
+}
+
+void CDirSize::AttachNonUsnWatchers ()
+{
+	std::shared_ptr<CFileCollector> pCollector = GetFileCollector();
+
+	CDriveArray ar;
+	GetDrives(ar);
+	for (unsigned int i = 0; i < ar.size(); i++) {
+		bool bFloppy = false;
+		CString type = ar[i].m_Type;
+		type.MakeLower();
+
+		if (type.Find(_T("floppy")) != -1)
+			bFloppy = true;
+
+		if (!bFloppy &&
+		    (ar[i].m_nType == DRIVE_FIXED || ar[i].m_nType == DRIVE_REMOVABLE)) {
+			wchar_t driveLetter = ar[i].m_Path.IsEmpty() ? 0 : ar[i].m_Path[0];
+			if (pCollector && driveLetter != 0 &&
+			    pCollector->isUsnMonitored(driveLetter)) {
+				continue;
+			}
+
+			CDirSizeChangeHandler* pHandler =
+			    new CDirSizeChangeHandler(this, ar[i].m_Path);
+			m_Watcher.WatchDirectory(
+			    ar[i].m_Path,
+			    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+			        FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+			    pHandler, TRUE);
+
+			m_Handlers.push_back(pHandler);
+		}
+	}
+}
+
+void CDirSize::StartUsnWatcher ()
+{
+	StopUsnWatcher();
+	std::shared_ptr<CFileCollector> pCollector = GetFileCollector();
+	if (!pCollector || m_bStopping.load())
+		return;
+
+	m_bStopUsnWatcher.store(false);
+	m_UsnThread = std::thread([this, pCollector]() {
+		while (!m_bStopUsnWatcher.load() && !m_bStopping.load()) {
+			for (int step = 0; step < 5; ++step) {
+				if (m_bStopUsnWatcher.load() || m_bStopping.load())
+					return;
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+
+			if (m_bStopUsnWatcher.load() || m_bStopping.load())
+				return;
+
+			std::wstring activeQuery;
+			SearchCategory activeCategory = SearchCategory::Everything;
+			HWND hMainWnd = NULL;
+			HWND hSearchWnd = NULL;
+			{
+				std::lock_guard<std::mutex> lock(m_CollectorMutex);
+				activeQuery = m_ActiveQuery;
+				activeCategory = m_ActiveCategory;
+				hMainWnd = m_hMainWnd;
+				hSearchWnd = m_hSearchPanelWnd;
+			}
+
+			bool affectsQuery = false;
+			std::vector<FsChangeEvent> fsChanges;
+			size_t changes = pCollector->poll_usn_changes(
+			    activeQuery, activeCategory, affectsQuery, &fsChanges);
+
+			if (!fsChanges.empty() && hMainWnd && ::IsWindow(hMainWnd)) {
+				auto* pBatch = new std::vector<FsChangeEvent>(std::move(fsChanges));
+				if (!::PostMessage(hMainWnd, WM_EXP_USN_CHANGES, 0,
+				                   reinterpret_cast<LPARAM>(pBatch))) {
+					delete pBatch;
+				}
+			}
+
+			if (changes > 0 && affectsQuery && hSearchWnd &&
+			    ::IsWindow(hSearchWnd)) {
+				::PostMessage(hSearchWnd, WM_SEARCH_INDEX_UPDATED,
+				              static_cast<WPARAM>(changes), 0);
+			}
+		}
+	});
+}
+
+void CDirSize::StopUsnWatcher ()
+{
+	m_bStopUsnWatcher.store(true);
+	if (m_UsnThread.joinable()) {
+		m_UsnThread.join();
+	}
+}
+
+void CDirSize::ProcessFsChanges (const std::vector<FsChangeEvent>& events)
+{
+	std::wstring lastPath;
+	FsChangeEvent::Type lastType = FsChangeEvent::Type::Modified;
+	bool hasLast = false;
+
+	for (const auto& ev : events) {
+		if (ev.path.empty())
+			continue;
+
+		// Coalesce consecutive identical non-rename events for the same path
+		if (hasLast && ev.type != FsChangeEvent::Type::Renamed &&
+		    ev.type == lastType && ev.path == lastPath) {
+			continue;
+		}
+		lastType = ev.type;
+		lastPath = ev.path;
+		hasLast = true;
+
+		switch (ev.type) {
+			case FsChangeEvent::Type::Added:
+				Invalidate(ev.path.c_str(), false);
+				break;
+			case FsChangeEvent::Type::Removed:
+				Invalidate(ev.path.c_str(), true);
+				break;
+			case FsChangeEvent::Type::Modified:
+				Invalidate(ev.path.c_str(), false);
+				break;
+			case FsChangeEvent::Type::Renamed:
+				InvalidateName(ev.path.c_str(), ev.newPath.c_str());
+				break;
+		}
+	}
+}
+
+void CDirSize::OnDeviceChange (WPARAM wParam, LPARAM lParam)
+{
+	if (wParam != DBT_DEVICEARRIVAL && wParam != DBT_DEVICEREMOVECOMPLETE)
+		return;
+
+	const DEV_BROADCAST_HDR* pHdr =
+	    reinterpret_cast<const DEV_BROADCAST_HDR*>(lParam);
+	if (!pHdr || pHdr->dbch_devicetype != DBT_DEVTYP_VOLUME)
+		return;
+
+	const DEV_BROADCAST_VOLUME* pVol =
+	    reinterpret_cast<const DEV_BROADCAST_VOLUME*>(pHdr);
+	DWORD mask = pVol->dbcv_unitmask;
+	std::shared_ptr<CFileCollector> pCollector = GetFileCollector();
+
+	for (int i = 0; i < 26; ++i) {
+		if (!(mask & (1u << i)))
+			continue;
+
+		wchar_t driveLetter = static_cast<wchar_t>(L'A' + i);
+		CString driveRoot;
+		driveRoot.Format(_T("%c:\\"), driveLetter);
+
+		if (wParam == DBT_DEVICEARRIVAL) {
+			UINT nType = ::GetDriveType(driveRoot);
+			if (nType != DRIVE_REMOVABLE && nType != DRIVE_FIXED)
+				continue;
+
+			bool alreadyWatched = false;
+			for (const auto* pH : m_Handlers) {
+				if (pH && pH->m_Path.CompareNoCase(driveRoot) == 0) {
+					alreadyWatched = true;
+					break;
+				}
+			}
+			if (!alreadyWatched &&
+			    (!pCollector || !pCollector->isUsnMonitored(driveLetter))) {
+				CDirSizeChangeHandler* pHandler =
+				    new CDirSizeChangeHandler(this, driveRoot);
+				m_Watcher.WatchDirectory(
+				    driveRoot,
+				    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+				        FILE_NOTIFY_CHANGE_DIR_NAME |
+				        FILE_NOTIFY_CHANGE_LAST_WRITE,
+				    pHandler, TRUE);
+				m_Handlers.push_back(pHandler);
+			}
+		} else if (wParam == DBT_DEVICEREMOVECOMPLETE) {
+			m_Watcher.UnwatchDirectory(driveRoot);
+			for (auto it = m_Handlers.begin(); it != m_Handlers.end();) {
+				if (*it && (*it)->m_Path.CompareNoCase(driveRoot) == 0) {
+					delete *it;
+					it = m_Handlers.erase(it);
+				} else {
+					++it;
+				}
+			}
+			if (pCollector) {
+				pCollector->remove_drive(driveLetter);
+				NotifySearchPanelIndexUpdated();
+			}
+		}
+	}
+}
+
+std::shared_ptr<CFileCollector> CDirSize::GetFileCollector () const
+{
+	std::lock_guard<std::mutex> lock(m_CollectorMutex);
+	return m_pCollector;
+}
+
+bool CDirSize::IsIndexing () const
+{
+	std::lock_guard<std::mutex> lock(m_CollectorMutex);
+	return m_bIndexing;
+}
+
+bool CDirSize::HasIndexed () const
+{
+	std::lock_guard<std::mutex> lock(m_CollectorMutex);
+	return m_bHasIndexed;
+}
+
+void CDirSize::SetSearchPanelWnd (HWND hWnd)
+{
+	std::lock_guard<std::mutex> lock(m_CollectorMutex);
+	m_hSearchPanelWnd = hWnd;
+}
+
+void CDirSize::SetActiveSearchFilter (const std::wstring& query,
+                                      SearchCategory category)
+{
+	std::lock_guard<std::mutex> lock(m_CollectorMutex);
+	m_ActiveQuery = query;
+	m_ActiveCategory = category;
+}
+
+void CDirSize::NotifySearchPanelIndexUpdated (WPARAM changes)
+{
+	HWND hSearchWnd = NULL;
+	{
+		std::lock_guard<std::mutex> lock(m_CollectorMutex);
+		hSearchWnd = m_hSearchPanelWnd;
+	}
+	if (hSearchWnd && ::IsWindow(hSearchWnd)) {
+		::PostMessage(hSearchWnd, WM_SEARCH_INDEX_UPDATED, changes, 0);
+	}
+}
+
+void CDirSize::OnWatcherFileAdded (const CString& strFileName)
+{
+	Invalidate(strFileName, false);
+	if (auto pCollector = GetFileCollector()) {
+		if (pCollector->apply_path_added(static_cast<LPCWSTR>(strFileName))) {
+			NotifySearchPanelIndexUpdated();
+		}
+	}
+}
+
+void CDirSize::OnWatcherFileRemoved (const CString& strFileName)
+{
+	Invalidate(strFileName, true);
+	if (auto pCollector = GetFileCollector()) {
+		if (pCollector->apply_path_removed(static_cast<LPCWSTR>(strFileName))) {
+			NotifySearchPanelIndexUpdated();
+		}
+	}
+}
+
+void CDirSize::OnWatcherFileModified (const CString& strFileName)
+{
+	Invalidate(strFileName, false);
+	if (auto pCollector = GetFileCollector()) {
+		if (pCollector->apply_path_modified(static_cast<LPCWSTR>(strFileName))) {
+			NotifySearchPanelIndexUpdated();
+		}
+	}
+}
+
+void CDirSize::OnWatcherFileNameChanged (const CString& strOldFileName,
+                                         const CString& strNewFileName)
+{
+	InvalidateName(strOldFileName, strNewFileName);
+	if (auto pCollector = GetFileCollector()) {
+		if (pCollector->apply_path_renamed(static_cast<LPCWSTR>(strOldFileName),
+		                                   static_cast<LPCWSTR>(strNewFileName))) {
+			NotifySearchPanelIndexUpdated();
+		}
+	}
+}
+
+void CDirSize::OnWatcherBufferOverflow (wchar_t driveLetter)
+{
+	if (driveLetter == 0 || m_bStopping.load())
+		return;
+
+	CString driveRoot;
+	driveRoot.Format(_T("%c:\\"), driveLetter);
+	Invalidate(driveRoot, false);
+
+	if (auto pCollector = GetFileCollector()) {
+		if (!pCollector->isUsnMonitored(driveLetter)) {
+			pCollector->remove_drive(driveLetter);
+			pCollector->scan_drive_fast(driveLetter);
+			NotifySearchPanelIndexUpdated();
+		}
 	}
 }
 
@@ -523,6 +929,9 @@ void CDirSize::Invalidate (const TCHAR *invalidate_path, bool bDelete) {
 		return;
 		
 	CString parent, name;
+	auto pCollector = GetFileCollector();
+	const bool bDriveIndexed =
+	    (pCollector && !path.IsEmpty() && pCollector->isDriveIndexed(path[0]));
 
 	if (bDelete) {
 		Split (path, parent, name);
@@ -548,12 +957,14 @@ void CDirSize::Invalidate (const TCHAR *invalidate_path, bool bDelete) {
 			dirinfo_it it = m_SizeMap.find ((LPCTSTR)path);
 			if (it != m_SizeMap.end ())
 			{	
-				CGuard guard2 (m_StackLock);	
-				m_SizeMap.erase (it);				
-				if (!IsInStack (parent, name)) {
-					FILETIME fTime;
-					GetLastWriteTime (parent, fTime);
-					m_Stack.push_back (CDirStackEl (parent, name, fTime));
+				m_SizeMap.erase (it);
+				if (!bDriveIndexed) {
+					CGuard guard2 (m_StackLock);	
+					if (!IsInStack (parent, name)) {
+						FILETIME fTime;
+						GetLastWriteTime (parent, fTime);
+						m_Stack.push_back (CDirStackEl (parent, name, fTime));
+					}
 				}				
 			}
 			path = parent;

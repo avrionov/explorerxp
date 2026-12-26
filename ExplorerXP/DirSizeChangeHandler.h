@@ -26,6 +26,7 @@ public:
 	virtual void On_FileRemoved (const CString & strFileName);// = 0;
 	virtual void On_FileModified (const CString & strFileName);// = 0;
 	virtual void On_FileNameChanged (const CString & strOldFileName, const CString & strNewFileName);// = 0;
+	virtual void On_ReadDirectoryChangesError (DWORD dwError, const CString & strDirectoryName);
 	CDirSize* m_pDirSize;
 	CString m_Path;
 

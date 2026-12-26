@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "fast_array.h"
@@ -153,6 +154,18 @@ struct VolumeJournalState {
   USN nextUsn;
 };
 
+struct FsChangeEvent {
+  enum class Type { Added, Removed, Modified, Renamed };
+  Type type = Type::Modified;
+  std::wstring path;
+  std::wstring newPath;
+};
+
+struct FolderSizeInfo {
+  ULONGLONG size = 0;
+  ULONGLONG sizeOnDisk = 0;
+};
+
 class CFileCollector {
  public:
   CFileCollector();
@@ -176,15 +189,31 @@ class CFileCollector {
   int getFailedDriveCount() const { return m_failedDrives; }
   void scan_all();
   void scan_all_journals();
+  bool scan_drive_fast(wchar_t driveLetter);
+  void remove_drive(wchar_t driveLetter);
+  bool isUsnMonitored(wchar_t driveLetter) const;
+  bool isDriveIndexed(wchar_t driveLetter) const;
+  bool getFolderSize(const std::wstring& fullFolderPath, ULONGLONG& outSize,
+                     ULONGLONG& outSizeOnDisk) const;
   void clear();
+
+  // Path-based incremental updates for non-USN drives (FAT32/exFAT/non-elevated)
+  bool apply_path_added(const std::wstring& fullPath);
+  bool apply_path_removed(const std::wstring& fullPath);
+  bool apply_path_modified(const std::wstring& fullPath);
+  bool apply_path_renamed(const std::wstring& oldFullPath,
+                          const std::wstring& newFullPath);
 
   // Polls all indexed NTFS volumes for USN journal changes and applies them
   // incrementally. Returns the number of applied index changes.
   // If activeQuery / activeCategory are provided, sets outAffectsQuery to true
   // only when at least one changed item matches the active filter.
+  // If pOutFsChanges is non-null, appends filesystem change notifications for
+  // CDirSize / CExplorerXPView.
   size_t poll_usn_changes(const std::wstring& activeQuery,
                           SearchCategory activeCategory,
-                          bool& outAffectsQuery);
+                          bool& outAffectsQuery,
+                          std::vector<FsChangeEvent>* pOutFsChanges = nullptr);
 
   void buildPathPool(
       wchar_t driveLetter,
@@ -201,17 +230,32 @@ class CFileCollector {
 
  private:
   static uint64_t MakeVolumeFrnKey(wchar_t driveLetter, DWORDLONG frn);
+  static std::wstring NormalizePathKey(const std::wstring& path);
+  static bool SplitFullPath(const std::wstring& fullPath, wchar_t& driveLetter,
+                            std::wstring& relDir, std::wstring& name);
   std::wstring getPathUnlocked(const MftFileInfo& file) const;
   std::wstring getFullPathUnlocked(const MftFileInfo& file) const;
   DWORD EnsureFolderPathIdUnlocked(wchar_t driveLetter, DWORDLONG folderFrn,
                                    DWORDLONG parentFrn,
                                    const std::wstring& folderName);
+  DWORD EnsurePathIdUnlocked(wchar_t driveLetter, const std::wstring& relPath);
+  void ScanSubtreeFastUnlocked(wchar_t driveLetter, const std::wstring& dirPath);
   void UpdateSubfolderPathsUnlocked(wchar_t driveLetter,
                                     const std::wstring& oldRelPath,
                                     const std::wstring& newRelPath);
   void RemoveSubtreeUnlocked(wchar_t driveLetter,
                              const std::wstring& folderRelPath);
+  void RemoveAtIndexUnlocked(size_t idx);
   void RemoveByKeyUnlocked(uint64_t key);
+  void RebuildFolderSizesUnlocked();
+  void AdjustAncestorFolderSizesUnlocked(const std::wstring& fullPath,
+                                         LONGLONG deltaSize,
+                                         LONGLONG deltaSizeOnDisk,
+                                         bool includeSelf = false);
+  void RemoveFolderSizeSubtreeUnlocked(const std::wstring& fullFolderPath);
+  void RenameFolderSizeSubtreeUnlocked(const std::wstring& oldFullFolderPath,
+                                       const std::wstring& newFullFolderPath,
+                                       bool parentChanged);
 
   mutable std::shared_mutex m_mutex;
   struct MatchPool;
@@ -220,6 +264,10 @@ class CFileCollector {
   std::vector<std::wstring> _paths;
   std::unordered_map<uint64_t, size_t> _frnToIndex;
   std::unordered_map<uint64_t, DWORD> _folderFrnToPathId;
+  std::unordered_map<std::wstring, size_t> _pathToIndex;
+  std::unordered_map<std::wstring, DWORD> _pathToPathId;
+  std::unordered_map<std::wstring, FolderSizeInfo> _folderSizes;
+  std::unordered_set<wchar_t> _indexedDriveSet;
   std::vector<VolumeJournalState> _journals;
 
   void ProcessMftRun(HANDLE hVolume, ULONGLONG startLcn, ULONGLONG clusterCount,

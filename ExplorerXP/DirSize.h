@@ -15,8 +15,16 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "DirChanges\DirectoryChanges.h"
 #include "MyLock.h"
+#include "Search\FileCollector.h"
 #include "globals.h"
 
 struct CDirInfo
@@ -109,8 +117,27 @@ public:
 	void AddWindow (CExplorerXPView *pView);
 	void DeleteWindow (CExplorerXPView *pView);
 
-	void Start ();
+	void Start (HWND hMainWnd = NULL);
 	void Stop ();
+	void StartIndexScan ();
+	void OnIndexScanComplete (std::shared_ptr<CFileCollector> pCollector);
+	void ProcessFsChanges (const std::vector<FsChangeEvent>& events);
+	void OnDeviceChange (WPARAM wParam, LPARAM lParam);
+
+	// Shared search index accessors & UI notification hooks
+	std::shared_ptr<CFileCollector> GetFileCollector () const;
+	bool IsIndexing () const;
+	bool HasIndexed () const;
+	void SetSearchPanelWnd (HWND hWnd);
+	void SetActiveSearchFilter (const std::wstring& query, SearchCategory category);
+
+	// Called by CDirSizeChangeHandler for non-USN drives (FAT32/exFAT/non-elevated)
+	void OnWatcherFileAdded (const CString& strFileName);
+	void OnWatcherFileRemoved (const CString& strFileName);
+	void OnWatcherFileModified (const CString& strFileName);
+	void OnWatcherFileNameChanged (const CString& strOldFileName, const CString& strNewFileName);
+	void OnWatcherBufferOverflow (wchar_t driveLetter);
+
 	void Invalidate (const TCHAR *path, bool bDelete = false);
 	void InvalidateName (const TCHAR *old_name, const TCHAR *new_name);
 	bool IsInStack (const TCHAR *path, const TCHAR *name);
@@ -142,6 +169,26 @@ public:
 	
 	CDirSizHandlerAr m_Handlers;
 	CDriveArray m_Drives;
+
+private:
+	void AttachNonUsnWatchers ();
+	void UnwatchAllNonUsnDrives ();
+	void StartUsnWatcher ();
+	void StopUsnWatcher ();
+	void NotifySearchPanelIndexUpdated (WPARAM changes = 1);
+
+	mutable std::mutex m_CollectorMutex;
+	std::shared_ptr<CFileCollector> m_pCollector;
+	bool m_bIndexing = false;
+	bool m_bHasIndexed = false;
+	HWND m_hMainWnd = NULL;
+	HWND m_hSearchPanelWnd = NULL;
+	std::wstring m_ActiveQuery;
+	SearchCategory m_ActiveCategory = SearchCategory::Everything;
+	std::atomic<bool> m_bStopping{false};
+	std::atomic<bool> m_bStopUsnWatcher{false};
+	std::thread m_UsnThread;
+	std::thread m_ScanThread;
 };
 
 #endif // __DIR_SIZE__

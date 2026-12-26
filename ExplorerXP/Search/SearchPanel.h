@@ -21,10 +21,6 @@
 #include "FileCollector.h"
 #include "globals.h"
 
-#define WM_SEARCH_SCAN_DONE (WM_APP + 107)
-#define WM_SEARCH_INDEX_UPDATED (WM_APP + 108)
-#define WM_SEARCH_RESULTS_READY (WM_APP + 109)
-
 class CSearchPanel;
 
 class CSearchDropTarget : public COleDropTarget {
@@ -107,20 +103,12 @@ class CSearchPanel : public CWnd {
   bool m_bHasPendingSearch;
   bool m_bStopSearchThread;
   std::thread m_SearchThread;
-  std::atomic<bool> m_bStopWatcher;
-  std::thread m_WatcherThread;
-  std::mutex m_QueryMutex;
-  std::wstring m_ActiveQuery;
-  SearchCategory m_ActiveCategory;
   std::vector<std::wstring> m_HighlightTerms;
   bool m_bScanning;
   bool m_bHasScanned;
   int m_nSortCol;
   bool m_bSortAsc;
-  CString m_ScanSpan;
 
-  void StartUsnWatcher();
-  void StopUsnWatcher();
   void StartSearchWorker();
   void StopSearchWorker();
   void LayoutControls(int cx, int cy);
@@ -151,6 +139,7 @@ class CSearchPanel : public CWnd {
   afx_msg void OnClearSearch();
   afx_msg void OnCategoryChanged();
   afx_msg void OnTimer(UINT_PTR nIDEvent);
+  afx_msg LRESULT OnScanStarted(WPARAM wParam, LPARAM lParam);
   afx_msg LRESULT OnScanDone(WPARAM wParam, LPARAM lParam);
   afx_msg LRESULT OnIndexUpdated(WPARAM wParam, LPARAM lParam);
   afx_msg LRESULT OnSearchResultsReady(WPARAM wParam, LPARAM lParam);

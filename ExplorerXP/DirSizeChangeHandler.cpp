@@ -37,20 +37,28 @@ CDirSizeChangeHandler::~CDirSizeChangeHandler()
 
 void CDirSizeChangeHandler::On_FileAdded(const CString & strFileName)
 {
-	m_pDirSize->Invalidate (strFileName);
+	m_pDirSize->OnWatcherFileAdded (strFileName);
 }
 
 void CDirSizeChangeHandler::On_FileRemoved(const CString & strFileName)
 {
-	m_pDirSize->Invalidate (strFileName, true);
+	m_pDirSize->OnWatcherFileRemoved (strFileName);
 }
 
 void CDirSizeChangeHandler::On_FileModified(const CString & strFileName)
 {
-	m_pDirSize->Invalidate (strFileName);
+	m_pDirSize->OnWatcherFileModified (strFileName);
 }
 
 void CDirSizeChangeHandler::On_FileNameChanged(const CString & strOldFileName, const CString & strNewFileName)
 {
-	m_pDirSize->InvalidateName (strOldFileName, strNewFileName);
+	m_pDirSize->OnWatcherFileNameChanged (strOldFileName, strNewFileName);
+}
+
+void CDirSizeChangeHandler::On_ReadDirectoryChangesError(DWORD dwError, const CString & strDirectoryName)
+{
+	if (dwError == ERROR_NOTIFY_ENUM_DIR && !strDirectoryName.IsEmpty())
+	{
+		m_pDirSize->OnWatcherBufferOverflow(strDirectoryName[0]);
+	}
 }

@@ -121,7 +121,8 @@ BEGIN_MESSAGE_MAP(CMainFrame, CPersistMDIFrame )
 	ON_MESSAGE(WM_SHELLNOTIFY, OnShellNotify)
 	ON_MESSAGE(WM_SHELLNOTIFYRBINDIR, OnNotifyRBinDir)
 	ON_MESSAGE(WM_EXP_OPENFROMSHELL, OnWmOpenFromShell)	
-	ON_MESSAGE(MSG_SHELLCHANGE, OnChangeDesktop)
+	ON_MESSAGE(WM_EXP_INDEX_READY, OnIndexReady)
+	ON_MESSAGE(WM_EXP_USN_CHANGES, OnUsnChanges)
 	
 	ON_COMMAND(ID_VIEW_TABSONTOP, OnViewTabsontop)
 	ON_COMMAND(ID_VIEW_TABSONBOTTOM, OnViewTabsonbottom)	
@@ -162,7 +163,7 @@ END_MESSAGE_MAP()
 
 CMainFrame::CMainFrame()
 :m_bAcc (true),
-m_bEmptyRecycle (true), m_ShellNotifyHandle(NULL), m_bCallingSetClipboardViewer(0), m_hNextClipboardViewer(NULL) {
+m_bEmptyRecycle (true), m_bCallingSetClipboardViewer(0), m_hNextClipboardViewer(NULL) {
 	// TODO: add member initialization code here
 	
 }
@@ -402,11 +403,6 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 		m_wndReBar.LoadState(sProfile);
     }
 
-	if (m_SearchBar.GetStyle() & WS_VISIBLE)
-	{
-		m_SearchPanel.EnsureScanned();
-	}
-
 	m_bCallingSetClipboardViewer = TRUE;
     m_hNextClipboardViewer = SetClipboardViewer();
     m_bCallingSetClipboardViewer = FALSE;
@@ -425,31 +421,6 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 	// save the tabs every 2 minutes
 	SetTimer(MAIN_SAVETABSTIMER, 60000 * 2, NULL);
 
-	// install shell notification handler
-	{
-		LPITEMIDLIST	pidlDesktop	= NULL;
-		HRESULT hr = SHGetSpecialFolderLocation (m_hWnd, CSIDL_DESKTOP, &pidlDesktop);
-		
-		if (FAILED(hr)) return 0;
-
-		SHChangeNotifyEntry cne;
-		cne.fRecursive	= TRUE;
-		cne.pidl	= pidlDesktop;
-
-		const LONG fEvents = SHCNE_CREATE | SHCNE_DELETE | 
-				SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEFOLDER | 
-				SHCNE_RENAMEITEM | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR |
-				SHCNE_ATTRIBUTES | SHCNE_FREESPACE;
-
-			m_ShellNotifyHandle = SHChangeNotifyRegister( m_hWnd, 
-				SHCNF_ACCEPT_INTERRUPTS | SHCNF_ACCEPT_NON_INTERRUPTS, 
-				fEvents, 
-				MSG_SHELLCHANGE, 
-				1, 
-				&cne );
-
-
-	}
 	return 0;
 }
 
@@ -752,69 +723,26 @@ LRESULT CMainFrame::OnShellNotify (WPARAM wParam, LPARAM lParam)
 	return 0;
 }
   
-void pidlToString( LPCITEMIDLIST lpIL, CString& retStr )
+LRESULT CMainFrame::OnIndexReady (WPARAM /*wParam*/, LPARAM lParam)
 {
-	static TCHAR buffer [MAX_PATH*32 + 2];
-	if( SHGetPathFromIDList( lpIL, buffer ) )
+	std::unique_ptr<std::shared_ptr<CFileCollector>> pPayload(
+		reinterpret_cast<std::shared_ptr<CFileCollector>*>(lParam));
+	if (pPayload && *pPayload)
 	{
-		retStr = buffer;
+		dirs.OnIndexScanComplete(std::move(*pPayload));
 	}
+	return 0;
 }
 
-LRESULT CMainFrame::OnChangeDesktop (WPARAM wParam, LPARAM lParam)
+LRESULT CMainFrame::OnUsnChanges (WPARAM /*wParam*/, LPARAM lParam)
 {
-	// Unpack string
-		if (wParam  == NULL)
-		 return NULL;
-
-		CString s1, s2;
-
-		const LPCITEMIDLIST* pidls = (LPCITEMIDLIST*)wParam;
-		const LONG wEventId = (LONG)lParam;
-
-		
-		pidlToString( pidls[0], s1 );
-
-		// Determine change type
-		switch( wEventId )
-		{
-		case SHCNE_CREATE:
-		//	addLocalFile( s1 );
-			dirs.Invalidate (s1);
-			break;
-		case SHCNE_MKDIR:
-		//	addLocalFolder( s1 );
-			dirs.Invalidate (s1);
-			break;
-		case SHCNE_RENAMEITEM:
-			pidlToString( pidls[1], s2 );		
-			//dirs.InvalidateName (s1, s2);
-			dirs.Invalidate (s2, true);
-			dirs.Invalidate (s1, false);
-			break;
-		case SHCNE_RENAMEFOLDER:
-			pidlToString( pidls[1], s2 );
-			// find a better solution here
-			//dirs.InvalidateName (s1, s2);
-			dirs.Invalidate (s2, true);
-			dirs.Invalidate (s1, false);
-			break;
-		case SHCNE_DELETE:
-		//	deleteLocalFile( s1 );
-			dirs.Invalidate (s1, true);
-			break;
-		case SHCNE_RMDIR:
-			dirs.Invalidate (s1, true);
-//			deleteLocalFolder( s1 );
-			break;
-		case SHCNE_UPDATEITEM:
-		case SHCNE_ATTRIBUTES:
-			dirs.Invalidate (s1);
-		//	updateLocalFile( s1 );
-			break;
-		}
-
-		return NULL;
+	std::unique_ptr<std::vector<FsChangeEvent>> pBatch(
+		reinterpret_cast<std::vector<FsChangeEvent>*>(lParam));
+	if (pBatch && !pBatch->empty())
+	{
+		dirs.ProcessFsChanges(*pBatch);
+	}
+	return 0;
 }
 
 void CMainFrame::OnActivateApp(BOOL bActive, DWORD hTask)
@@ -996,16 +924,9 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
 	if (pMsg->message == WM_DEVICECHANGE)
 	{
 		gDriveViewer.MarkForUpdate ();
-		m_DriveTree.MarkForUpdate ();		
+		m_DriveTree.MarkForUpdate ();
+		dirs.OnDeviceChange(pMsg->wParam, pMsg->lParam);
 		TRACE(_T("Drive Update %d\n"), pMsg->wParam);
-			/*switch (pMsg->wParam){
-				case DBT_DEVICEARRIVAL:				// 
-				case DBT_DEVICEREMOVECOMPLETE:		// We only concern about these two cases.
-					{
-						TRACE("Drive Update\n");
-						gDriveViewer.MarkForUpdate ();
-					}
-			}	*/
 	}
 
 //	if ((pMsg->message == WM_WININICHANGE) || (pMsg->message == WM_THEMECHANGED))
