@@ -12,6 +12,7 @@
 
 #include "stdafx.h"
 #include "SearchPanel.h"
+#include "SearchQuery.h"
 #include "ExplorerXPView.h"
 #include "InOut.h"
 #include "ShellContextMenu.h"
@@ -660,7 +661,7 @@ void CSearchPanel::RunSearch(bool /*bShowWaitCursor*/) {
   query.Trim();
 
   SearchCategory category = GetSelectedCategory();
-  ParseHighlightTerms(query, m_HighlightTerms, false);
+  SearchQuery(static_cast<LPCWSTR>(query)).extractHighlightTerms(m_HighlightTerms);
   {
     std::lock_guard<std::mutex> lock(m_QueryMutex);
     m_ActiveQuery = static_cast<LPCWSTR>(query);

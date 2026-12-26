@@ -4,6 +4,8 @@ VisualStudioVersion = 16.0.29905.134
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "ExplorerXP", "ExplorerXP\ExplorerXP.vcxproj", "{9F841482-902E-49D1-93CE-F88DBDC62096}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "SearchQueryTests", "SearchQueryTests\SearchQueryTests.vcxproj", "{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Unicode Debug|Win32 = Unicode Debug|Win32
@@ -26,6 +28,18 @@ Global
 		{9F841482-902E-49D1-93CE-F88DBDC62096}.Unicode Release|Win32.Build.0 = Release|Win32
 		{9F841482-902E-49D1-93CE-F88DBDC62096}.Unicode Release|x64.ActiveCfg = Release|x64
 		{9F841482-902E-49D1-93CE-F88DBDC62096}.Unicode Release|x64.Build.0 = Release|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Debug|Win32.ActiveCfg = Debug|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Debug|Win32.Build.0 = Debug|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Debug|x64.ActiveCfg = Debug|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Debug|x64.Build.0 = Debug|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release - Opt|Win32.ActiveCfg = Release|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release - Opt|Win32.Build.0 = Release|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release - Opt|x64.ActiveCfg = Release|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release - Opt|x64.Build.0 = Release|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release|Win32.ActiveCfg = Release|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release|Win32.Build.0 = Release|Win32
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release|x64.ActiveCfg = Release|x64
+		{D4B7A6F2-5C83-4B7A-9F21-6E8B3E9D1C42}.Unicode Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -1073,6 +1073,7 @@
     <ClInclude Include="PatternMatchBar.h" />
     <ClInclude Include="Search\FileCollector.h" />
     <ClInclude Include="Search\SearchPanel.h" />
+    <ClInclude Include="Search\SearchQuery.h" />
     <ClInclude Include="debug_new.h" />
     <ClInclude Include="Dialogs\AddEditPatternDlg.h" />
     <ClInclude Include="Dialogs\Charts.h" />

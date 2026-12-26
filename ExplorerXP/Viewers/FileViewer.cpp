@@ -17,6 +17,7 @@
 #include "Options.h"
 #include "FileShellAttributes.h"
 #include "TextUtil.h"
+#include "Search/SearchQuery.h"
 #include <shlwapi.h>
 
 #ifdef _DEBUG
@@ -276,49 +277,12 @@ void CFileViewer::GetFolder(fast_array<CFileInfo> &array, const TCHAR *path) {
   FindClose(hFind);
 }
 
-static CString BuildEffectivePattern(const CString &rawFilter) {
-  CString pattern = rawFilter;
-  pattern.TrimLeft();
-  pattern.TrimRight();
-  if (pattern.IsEmpty())
-    return EMPTYSTR;
-
-  CString effective;
-  int start = 0;
-  int len = pattern.GetLength();
-  while (start < len) {
-    int semi = pattern.Find(_T(';'), start);
-    if (semi == -1)
-      semi = len;
-
-    CString token = pattern.Mid(start, semi - start);
-    token.TrimLeft();
-    token.TrimRight();
-    if (!token.IsEmpty()) {
-      if (!effective.IsEmpty())
-        effective += _T(';');
-
-      if (token.FindOneOf(_T("*?")) != -1) {
-        effective += token;
-      } else {
-        effective += _T('*');
-        effective += token;
-        effective += _T('*');
-      }
-    }
-    start = semi + 1;
-  }
-
-  return effective;
-}
-
 void CFileViewer::ApplyFilter() {
-  CString effectivePattern = BuildEffectivePattern(m_Filter);
+  SearchQuery query(static_cast<LPCWSTR>(m_Filter));
 
   m_Array.clear();
   for (int i = 0; i < static_cast<int>(m_AllFiles.size()); i++) {
-    if (effectivePattern.IsEmpty() ||
-        PathMatchSpec(m_AllFiles[i].m_FileInfo.cFileName, effectivePattern)) {
+    if (query.empty() || query.matches(m_AllFiles[i].m_FileInfo.cFileName)) {
       m_Array.last() = m_AllFiles[i];
       m_Array.add();
     }
@@ -327,7 +291,7 @@ void CFileViewer::ApplyFilter() {
 
   if (m_pGridCtrl) {
     std::vector<std::wstring> terms;
-    ParseHighlightTerms(m_Filter, terms, true);
+    query.extractHighlightTerms(terms);
     m_pGridCtrl->SetHighlightTerms(terms);
   }
 }

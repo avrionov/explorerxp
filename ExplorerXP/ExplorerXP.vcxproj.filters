@@ -748,6 +748,9 @@
     <ClInclude Include="Search\FileCollector.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="Search\SearchQuery.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Search\SearchPanel.h">
       <Filter>Header Files</Filter>
     </ClInclude>

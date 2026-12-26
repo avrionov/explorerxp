@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "FileCollector.h"
+#include "SearchQuery.h"
 #include "globals.h"
 #include "InOut.h"
 #include "tchar.h"
@@ -61,26 +62,6 @@ LONGLONG DecodeRunOffset(const BYTE *pBuffer, BYTE length) {
 
 inline DWORDLONG GetMftRecordIndex(DWORDLONG frn) {
   return frn & 0x0000FFFFFFFFFFFFULL;
-}
-
-bool ContainsCaseInsensitive(std::wstring_view name,
-                             std::wstring_view query) noexcept {
-  if (query.empty())
-    return true;
-  if (name.length() < query.length())
-    return false;
-
-  const size_t maxOffset = name.length() - query.length();
-
-  for (size_t i = 0; i <= maxOffset; ++i) {
-    if (::CompareStringOrdinal(
-            name.data() + i, static_cast<int>(query.length()), query.data(),
-            static_cast<int>(query.length()), TRUE) == CSTR_EQUAL) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 bool ExtensionInList(std::wstring_view ext,
@@ -732,28 +713,10 @@ bool CFileCollector::match_string(
   if (_fileList.empty() || isCanceled())
     return !isCanceled();
 
-  const std::wstring_view query = searchPattern ? std::wstring_view(searchPattern)
-                                                : std::wstring_view();
-  std::vector<std::wstring_view> terms;
-  size_t start = 0;
-  while (start < query.length()) {
-    while (start < query.length() &&
-           (query[start] == L' ' || query[start] == L'\t')) {
-      ++start;
-    }
-    if (start >= query.length())
-      break;
+  const SearchQuery parsedQuery(
+      searchPattern ? std::wstring_view(searchPattern) : std::wstring_view());
 
-    size_t end = start;
-    while (end < query.length() && query[end] != L' ' && query[end] != L'\t') {
-      ++end;
-    }
-
-    terms.emplace_back(query.substr(start, end - start));
-    start = end;
-  }
-
-  if (terms.empty() && category == SearchCategory::Everything)
+  if (parsedQuery.empty() && category == SearchCategory::Everything)
     return true;
 
   const size_t totalFiles = _fileList.size();
@@ -774,7 +737,7 @@ bool CFileCollector::match_string(
   const size_t chunkSize = (totalFiles + numThreads - 1) / numThreads;
   std::vector<TMftFileInfofoVector> threadResults(numThreads);
 
-  auto runChunk = [this, &terms, category, chunkSize, totalFiles,
+  auto runChunk = [this, &parsedQuery, category, chunkSize, totalFiles,
                    &threadResults, isCanceled](unsigned int t) {
     const size_t startIdx = static_cast<size_t>(t) * chunkSize;
     if (startIdx >= totalFiles)
@@ -786,7 +749,7 @@ bool CFileCollector::match_string(
 
     const MftFileInfo *pData = _fileList.data();
 
-    if (terms.empty()) {
+    if (parsedQuery.empty()) {
       for (size_t i = startIdx; i < endIdx; ++i) {
         if ((i & 4095) == 0 && isCanceled())
           return;
@@ -794,30 +757,12 @@ bool CFileCollector::match_string(
           localList.push_back(pData[i]);
         }
       }
-    } else if (terms.size() == 1) {
-      const std::wstring_view singleTerm = terms[0];
-      for (size_t i = startIdx; i < endIdx; ++i) {
-        if ((i & 4095) == 0 && isCanceled())
-          return;
-        if (MatchesCategory(pData[i], category) &&
-            ContainsCaseInsensitive(pData[i].name, singleTerm)) {
-          localList.push_back(pData[i]);
-        }
-      }
     } else {
       for (size_t i = startIdx; i < endIdx; ++i) {
         if ((i & 4095) == 0 && isCanceled())
           return;
-        if (!MatchesCategory(pData[i], category))
-          continue;
-        bool matchesAll = true;
-        for (const auto &term : terms) {
-          if (!ContainsCaseInsensitive(pData[i].name, term)) {
-            matchesAll = false;
-            break;
-          }
-        }
-        if (matchesAll) {
+        if (MatchesCategory(pData[i], category) &&
+            parsedQuery.matches(pData[i].name)) {
           localList.push_back(pData[i]);
         }
       }
@@ -1183,37 +1128,17 @@ size_t CFileCollector::poll_usn_changes(const std::wstring &activeQuery,
     std::wstring name;
   };
 
-  // Pre-parse active query terms so we can tell if any change affects the UI
-  std::vector<std::wstring_view> activeTerms;
-  {
-    std::wstring_view q(activeQuery);
-    size_t start = 0;
-    while (start < q.length()) {
-      while (start < q.length() && (q[start] == L' ' || q[start] == L'\t'))
-        ++start;
-      if (start >= q.length())
-        break;
-      size_t end = start;
-      while (end < q.length() && q[end] != L' ' && q[end] != L'\t')
-        ++end;
-      activeTerms.emplace_back(q.substr(start, end - start));
-      start = end;
-    }
-  }
-
+  // Pre-parse active query so we can tell if any change affects the UI
+  const SearchQuery parsedActiveQuery(activeQuery);
   const bool hasActiveFilter =
-      !activeTerms.empty() || activeCategory != SearchCategory::Everything;
+      !parsedActiveQuery.empty() || activeCategory != SearchCategory::Everything;
 
   auto matchesActive = [&](const MftFileInfo &info) -> bool {
     if (!hasActiveFilter)
       return false;
     if (!MatchesCategory(info, activeCategory))
       return false;
-    for (const auto &term : activeTerms) {
-      if (!ContainsCaseInsensitive(info.name, term))
-        return false;
-    }
-    return true;
+    return parsedActiveQuery.matches(info.name);
   };
 
   // Snapshot journal descriptors under shared lock so I/O runs lock-free
