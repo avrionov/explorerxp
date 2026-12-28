@@ -2,10 +2,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <intrin.h>
+#include <limits>
 #include <list>
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -109,7 +112,7 @@ struct FILE_NAME_ATTRIBUTE {
 
 #pragma pack(pop)
 
-enum class FileType { NormalFile, Folder, SymbolicLink };
+enum class FileType : uint8_t { NormalFile = 0, Folder = 1, SymbolicLink = 2 };
 
 enum class SearchCategory {
   Everything = 0,
@@ -122,6 +125,7 @@ enum class SearchCategory {
   Pictures
 };
 
+// Materialized result entry returned by match_string() for UI display.
 struct MftFileInfo {
   std::wstring name;
   DWORDLONG fileId;
@@ -136,9 +140,11 @@ struct MftFileInfo {
 
 typedef std::vector<MftFileInfo> TMftFileInfofoVector;
 
+// Temporary folder record used only during MFT scan (zero heap strings).
 struct FolderNode {
-  std::wstring name;
-  DWORDLONG parentFileId;
+  uint32_t nameOffset = 0;
+  uint16_t nameLen = 0;
+  DWORDLONG parentFileId = 0;
 };
 
 struct ExtRecordMeta {
@@ -164,6 +170,273 @@ struct FsChangeEvent {
 struct FolderSizeInfo {
   ULONGLONG size = 0;
   ULONGLONG sizeOnDisk = 0;
+};
+
+// Compact 40-byte internal file entry (zero per-file heap allocations).
+struct CompactFileEntry {
+  uint64_t fileId = 0;
+  uint64_t fileSize = 0;
+  uint64_t lastWriteTime = 0;
+  uint32_t nameOffset = 0;
+  uint32_t pathId = 0;
+  uint32_t attributes = 0;
+  uint16_t nameLen = 0;
+  uint8_t driveIdx = 0;  // 0..25 ('A'..'Z')
+  uint8_t type = 0;      // FileType
+};
+static_assert(sizeof(CompactFileEntry) == 40,
+              "CompactFileEntry must be 40 bytes");
+
+// Compact 28-byte folder tree node + live precalculated folder size.
+#pragma pack(push, 4)
+struct CompactFolderNode {
+  uint32_t parentPathId = 0;  // 0 = drive root
+  uint32_t nameOffset = 0;    // offset into _nameArena
+  uint16_t nameLen = 0;
+  uint8_t driveIdx = 0;
+  uint8_t alive = 1;
+  uint64_t size = 0;
+  uint64_t sizeOnDisk = 0;
+};
+#pragma pack(pop)
+static_assert(sizeof(CompactFolderNode) == 28,
+              "CompactFolderNode must be 28 bytes");
+
+// Flat open-addressing hash map (12 bytes/slot, zero per-entry heap allocs).
+class FlatU64U32Map {
+ public:
+  static constexpr uint64_t kEmpty = (std::numeric_limits<uint64_t>::max)();
+  static constexpr uint64_t kTombstone =
+      (std::numeric_limits<uint64_t>::max)() - 1;
+
+#pragma pack(push, 4)
+  struct Slot {
+    uint64_t key = kEmpty;
+    uint32_t value = 0;
+  };
+#pragma pack(pop)
+  static_assert(sizeof(Slot) == 12, "Slot must be 12 bytes");
+
+  static inline uint64_t MixHash64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+  }
+
+  static inline size_t FastRange(uint64_t hash, size_t range) noexcept {
+#if defined(_M_X64)
+    unsigned __int64 hi = 0;
+    (void)_umul128(hash, static_cast<unsigned __int64>(range), &hi);
+    return static_cast<size_t>(hi);
+#else
+    return static_cast<size_t>(hash % range);
+#endif
+  }
+
+  void reserve(size_t expectedItems) {
+    if (expectedItems == 0)
+      return;
+    size_t targetCap = static_cast<size_t>(expectedItems * 10 / 7) + 16;
+    if (targetCap > _slots.size()) {
+      rehash(targetCap);
+    }
+  }
+
+  void clear() {
+    _slots.clear();
+    _slots.shrink_to_fit();
+    _size = 0;
+    _tombstones = 0;
+  }
+
+  size_t size() const noexcept { return _size; }
+
+  void insertOrAssign(uint64_t key, uint32_t value) {
+    ensureCapacity();
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    size_t firstTombstone = cap;
+    for (;;) {
+      Slot& s = _slots[idx];
+      if (s.key == key) {
+        s.value = value;
+        return;
+      }
+      if (s.key == kEmpty) {
+        if (firstTombstone != cap) {
+          _slots[firstTombstone] = {key, value};
+          --_tombstones;
+        } else {
+          s = {key, value};
+        }
+        ++_size;
+        return;
+      }
+      if (s.key == kTombstone && firstTombstone == cap) {
+        firstTombstone = idx;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  // Allows duplicate keys (used for path-hash -> pathId lookup with collision
+  // verification). Skips exact (key, value) duplicates.
+  void insertMulti(uint64_t key, uint32_t value) {
+    ensureCapacity();
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    size_t firstTombstone = cap;
+    for (;;) {
+      Slot& s = _slots[idx];
+      if (s.key == key && s.value == value) {
+        return;
+      }
+      if (s.key == kEmpty) {
+        if (firstTombstone != cap) {
+          _slots[firstTombstone] = {key, value};
+          --_tombstones;
+        } else {
+          s = {key, value};
+        }
+        ++_size;
+        return;
+      }
+      if (s.key == kTombstone && firstTombstone == cap) {
+        firstTombstone = idx;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  bool find(uint64_t key, uint32_t& outValue) const noexcept {
+    if (_slots.empty())
+      return false;
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    for (;;) {
+      const Slot& s = _slots[idx];
+      if (s.key == key) {
+        outValue = s.value;
+        return true;
+      }
+      if (s.key == kEmpty) {
+        return false;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  bool erase(uint64_t key) noexcept {
+    if (_slots.empty())
+      return false;
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    for (;;) {
+      Slot& s = _slots[idx];
+      if (s.key == key) {
+        s.key = kTombstone;
+        s.value = 0;
+        --_size;
+        ++_tombstones;
+        return true;
+      }
+      if (s.key == kEmpty) {
+        return false;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  bool eraseMatching(uint64_t key, uint32_t value) noexcept {
+    if (_slots.empty())
+      return false;
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    for (;;) {
+      Slot& s = _slots[idx];
+      if (s.key == key && s.value == value) {
+        s.key = kTombstone;
+        s.value = 0;
+        --_size;
+        ++_tombstones;
+        return true;
+      }
+      if (s.key == kEmpty) {
+        return false;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  template <typename Pred>
+  bool findMatching(uint64_t key, Pred&& pred) const {
+    if (_slots.empty())
+      return false;
+    const size_t cap = _slots.size();
+    size_t idx = FastRange(MixHash64(key), cap);
+    for (;;) {
+      const Slot& s = _slots[idx];
+      if (s.key == key) {
+        if (pred(s.value))
+          return true;
+      } else if (s.key == kEmpty) {
+        return false;
+      }
+      if (++idx == cap)
+        idx = 0;
+    }
+  }
+
+  template <typename Pred>
+  void eraseIf(Pred&& pred) {
+    for (auto& s : _slots) {
+      if (s.key != kEmpty && s.key != kTombstone && pred(s.key, s.value)) {
+        s.key = kTombstone;
+        s.value = 0;
+        --_size;
+        ++_tombstones;
+      }
+    }
+  }
+
+ private:
+  void ensureCapacity() {
+    if ((_size + _tombstones + 1) * 10 >= _slots.size() * 7) {
+      size_t newCap = _slots.empty() ? 64 : (_slots.size() * 3 / 2 + 16);
+      if (_size * 2 < _slots.size() && _tombstones > _size / 4) {
+        newCap = _slots.size();
+      }
+      rehash(newCap);
+    }
+  }
+
+  void rehash(size_t newCap) {
+    std::vector<Slot> next(newCap);
+    for (const auto& s : _slots) {
+      if (s.key != kEmpty && s.key != kTombstone) {
+        size_t idx = FastRange(MixHash64(s.key), newCap);
+        while (next[idx].key != kEmpty) {
+          if (++idx == newCap)
+            idx = 0;
+        }
+        next[idx] = s;
+      }
+    }
+    _slots.swap(next);
+    _tombstones = 0;
+  }
+
+  std::vector<Slot> _slots;
+  size_t _size = 0;
+  size_t _tombstones = 0;
 };
 
 class CFileCollector {
@@ -206,67 +479,83 @@ class CFileCollector {
 
   // Polls all indexed NTFS volumes for USN journal changes and applies them
   // incrementally. Returns the number of applied index changes.
-  // If activeQuery / activeCategory are provided, sets outAffectsQuery to true
-  // only when at least one changed item matches the active filter.
-  // If pOutFsChanges is non-null, appends filesystem change notifications for
-  // CDirSize / CExplorerXPView.
   size_t poll_usn_changes(const std::wstring& activeQuery,
                           SearchCategory activeCategory,
                           bool& outAffectsQuery,
                           std::vector<FsChangeEvent>* pOutFsChanges = nullptr);
 
-  void buildPathPool(
-      wchar_t driveLetter,
-      const std::unordered_map<DWORDLONG, FolderNode>& folderMap,
-      size_t startFileIdx);
-  std::wstring ResolveFolderPath(
-      DWORDLONG folderFrn,
-      const std::unordered_map<DWORDLONG, FolderNode>& folderMap,
-      std::unordered_map<DWORDLONG, std::wstring>& resolvedCache) const;
-
   std::wstring getPath(const MftFileInfo& file) const;
   std::wstring getFullPath(const MftFileInfo& file) const;
-  bool EnumerateMftDataRuns(wchar_t driveLetter);
+  bool EnumerateMftDataRuns(wchar_t driveLetter, bool deferFrnIndex = false);
 
  private:
-  static uint64_t MakeVolumeFrnKey(wchar_t driveLetter, DWORDLONG frn);
+  static uint8_t DriveLetterToIdx(wchar_t driveLetter) noexcept;
+  static wchar_t DriveIdxToLetter(uint8_t driveIdx) noexcept;
+  static uint64_t MakeVolumeFrnKey(wchar_t driveLetter, DWORDLONG frn) noexcept;
+  static uint64_t MakeVolumeFrnKey(uint8_t driveIdx, DWORDLONG frn) noexcept;
   static std::wstring NormalizePathKey(const std::wstring& path);
+  static uint64_t HashPathLower(std::wstring_view path) noexcept;
   static bool SplitFullPath(const std::wstring& fullPath, wchar_t& driveLetter,
                             std::wstring& relDir, std::wstring& name);
-  std::wstring getPathUnlocked(const MftFileInfo& file) const;
-  std::wstring getFullPathUnlocked(const MftFileInfo& file) const;
-  DWORD EnsureFolderPathIdUnlocked(wchar_t driveLetter, DWORDLONG folderFrn,
-                                   DWORDLONG parentFrn,
-                                   const std::wstring& folderName);
-  DWORD EnsurePathIdUnlocked(wchar_t driveLetter, const std::wstring& relPath);
-  void ScanSubtreeFastUnlocked(wchar_t driveLetter, const std::wstring& dirPath);
-  void UpdateSubfolderPathsUnlocked(wchar_t driveLetter,
-                                    const std::wstring& oldRelPath,
-                                    const std::wstring& newRelPath);
-  void RemoveSubtreeUnlocked(wchar_t driveLetter,
-                             const std::wstring& folderRelPath);
+
+  void AppendNameUtf8Unlocked(std::wstring_view wname, uint32_t& outOffset,
+                              uint16_t& outLen);
+  void DecodeNameUnlocked(uint32_t offset, uint16_t len,
+                          std::wstring& out) const;
+  std::string_view GetNameUtf8ViewUnlocked(uint32_t offset,
+                                           uint16_t len) const noexcept;
+  MftFileInfo MaterializeEntryUnlocked(const CompactFileEntry& e) const;
+
+  void ReconstructFolderPathUnlocked(uint32_t pathId, std::wstring& out) const;
+  std::wstring GetPathUnlocked(uint8_t driveIdx, uint32_t pathId) const;
+  std::wstring GetFullPathUnlocked(const CompactFileEntry& e) const;
+  uint32_t FindFolderPathIdUnlocked(std::wstring_view fullFolderPath) const;
+
+  void BuildPathPoolUnlocked(
+      wchar_t driveLetter,
+      const std::unordered_map<DWORDLONG, FolderNode>& folderMap,
+      const std::vector<DWORDLONG>& parentFrns, size_t startFileIdx,
+      bool deferFrnIndex);
+  uint32_t EnsureFolderNodeForUsnUnlocked(uint8_t driveIdx, DWORDLONG folderFrn,
+                                          uint32_t parentPathId,
+                                          uint32_t nameOffset,
+                                          uint16_t nameLen);
+  uint32_t EnsurePathIdUnlocked(uint8_t driveIdx, const std::wstring& relPath);
+  void ScanSubtreeFastUnlocked(uint8_t driveIdx, const std::wstring& dirPath);
+
+  bool IsFolderDescendantUnlocked(uint32_t candidatePid,
+                                  uint32_t ancestorPid) const noexcept;
+  void CollectFolderSubtreeUnlocked(uint32_t rootPid,
+                                    std::vector<uint32_t>& outPids) const;
   void RemoveAtIndexUnlocked(size_t idx);
   void RemoveByKeyUnlocked(uint64_t key);
+  void RemoveFolderSubtreeByPathIdUnlocked(uint32_t rootPid);
+  void RenameOrMoveFolderByPathIdUnlocked(uint32_t folderPid,
+                                          uint8_t newDriveIdx,
+                                          uint32_t newParentPathId,
+                                          uint32_t newNameOffset,
+                                          uint16_t newNameLen);
+
   void RebuildFolderSizesUnlocked();
-  void AdjustAncestorFolderSizesUnlocked(const std::wstring& fullPath,
-                                         LONGLONG deltaSize,
-                                         LONGLONG deltaSizeOnDisk,
-                                         bool includeSelf = false);
-  void RemoveFolderSizeSubtreeUnlocked(const std::wstring& fullFolderPath);
-  void RenameFolderSizeSubtreeUnlocked(const std::wstring& oldFullFolderPath,
-                                       const std::wstring& newFullFolderPath,
-                                       bool parentChanged);
+  void ApplyFolderDeltaUnlocked(uint8_t driveIdx, uint32_t pathId,
+                                int64_t deltaSize,
+                                int64_t deltaSizeOnDisk) noexcept;
 
   mutable std::shared_mutex m_mutex;
   struct MatchPool;
   mutable std::unique_ptr<MatchPool> m_matchPool;
-  TMftFileInfofoVector _fileList;
-  std::vector<std::wstring> _paths;
-  std::unordered_map<uint64_t, size_t> _frnToIndex;
-  std::unordered_map<uint64_t, DWORD> _folderFrnToPathId;
-  std::unordered_map<std::wstring, size_t> _pathToIndex;
-  std::unordered_map<std::wstring, DWORD> _pathToPathId;
-  std::unordered_map<std::wstring, FolderSizeInfo> _folderSizes;
+
+  // Compact contiguous storage (~84 bytes/entry total)
+  std::vector<CompactFileEntry> _entries;
+  std::vector<char> _nameArena;
+  FlatU64U32Map _frnToIndex;
+  std::vector<CompactFolderNode> _folders;
+  FlatU64U32Map _folderFrnToPathId;
+  FlatU64U32Map _pathHashToPathId;
+  FolderSizeInfo _rootSizes[26] = {};
+
+  // Only populated for non-USN drives (0 bytes on elevated NTFS drives)
+  std::unordered_map<std::wstring, uint32_t> _pathToIndex;
   std::unordered_set<wchar_t> _indexedDriveSet;
   std::vector<VolumeJournalState> _journals;
 
@@ -274,7 +563,8 @@ class CFileCollector {
                      DWORD bytesPerCluster, DWORD bytesPerRecord,
                      wchar_t driveLetter, ULONGLONG& currentRecordIndex,
                      std::unordered_map<DWORDLONG, FolderNode>& folderMap,
-                     std::unordered_map<DWORDLONG, ExtRecordMeta>& extMetaMap);
+                     std::unordered_map<DWORDLONG, ExtRecordMeta>& extMetaMap,
+                     std::vector<DWORDLONG>& parentFrns);
 
   size_t count;
   int m_indexedDrives;

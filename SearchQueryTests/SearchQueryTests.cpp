@@ -464,6 +464,21 @@ void RunFsChangeEventAndTrailingSlashTests() {
   ExpectTrue(ev.type == FsChangeEvent::Type::Modified && ev.path.empty() &&
                  ev.newPath.empty(),
              "FsChangeEvent default state");
+
+  // Verify .ts (TypeScript) is not classified as Video, while .mp4/.m2ts are
+  const fs::path tsFile = tmp.root / L"app.ts";
+  const fs::path mp4File = tmp.root / L"clip.mp4";
+  const fs::path m2tsFile = tmp.root / L"stream.m2ts";
+  WriteFileBytes(tsFile, "export const x = 1;");
+  WriteFileBytes(mp4File, "video");
+  WriteFileBytes(m2tsFile, "stream");
+  fc.apply_path_added(tsFile.wstring());
+  fc.apply_path_added(mp4File.wstring());
+  fc.apply_path_added(m2tsFile.wstring());
+  TMftFileInfofoVector videoMatches;
+  fc.match_string(L"", videoMatches, SearchCategory::Video);
+  ExpectTrue(videoMatches.size() == 2,
+             "Video category matches .mp4 and .m2ts but excludes .ts");
 }
 
 void RunFileCollectorFolderSizeTests() {
@@ -560,7 +575,7 @@ void RunCompactIndexCorrectnessTests() {
   using namespace compact_index;
 
   // 1. FlatU64U32Map insert / find / overwrite / erase / tombstone reuse
-  FlatU64U32Map map;
+  compact_index::FlatU64U32Map map;
   for (uint32_t i = 1; i <= 5000; ++i) {
     map.insertOrAssign(static_cast<uint64_t>(i) * 17ULL, i);
   }

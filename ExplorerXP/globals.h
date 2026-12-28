@@ -47,6 +47,7 @@
 #define WM_EXP_SAVETABS		  (WM_USER + 511) // set state - for folders only 
 #define WM_EXP_INDEX_READY    (WM_USER + 512) // unified FileCollector scan completed
 #define WM_EXP_USN_CHANGES    (WM_USER + 513) // batched USN FsChangeEvent vector for UI thread
+#define WM_EXP_DRIVES_READY   (WM_USER + 514) // async CDriveViewer::GetDrives result for UI thread
 
 #define WM_SEARCH_SCAN_DONE     (WM_APP + 107)
 #define WM_SEARCH_INDEX_UPDATED (WM_APP + 108)

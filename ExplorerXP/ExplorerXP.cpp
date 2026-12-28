@@ -223,6 +223,7 @@ BOOL CExplorerXPApp::InitInstance()
 
 	LoadFilters ();
 	dirs.Start (pMainFrame->GetSafeHwnd());
+	gDriveViewer.Start (pMainFrame->GetSafeHwnd());
 
 	LoadDefaultTabs();
 	

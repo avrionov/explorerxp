@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -106,6 +107,7 @@ public:
 	
 	//void GetFolder (std::vector <WIN32_FIND_DATA> &array, const TCHAR *path);
 	void Cycler ();
+	void WakeCycler ();
 	void AddDir (const TCHAR *path, const TCHAR *file, FILETIME &time);
 	bool GetDir (CString &path, CString &file, FILETIME &time);
 	void Clear ();
@@ -189,6 +191,10 @@ private:
 	std::atomic<bool> m_bStopUsnWatcher{false};
 	std::thread m_UsnThread;
 	std::thread m_ScanThread;
+	std::mutex m_CyclerMutex;
+	std::condition_variable m_CyclerCv;
+	std::thread m_CyclerThread;
+	bool m_bCyclerWake = false;
 };
 
 #endif // __DIR_SIZE__

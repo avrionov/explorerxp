@@ -17,6 +17,10 @@
 #pragma once
 #endif // _MSC_VER > 1000
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "Viewer.h"
 #include "globals.h"
 #include "MyLock.h"
@@ -53,6 +57,10 @@ public:
 
 	void MarkForUpdate () { m_bNeedUpdate = true;}
 	void CheckUpdate ();
+	void Start (HWND hMainWnd);
+	void Stop ();
+	void RequestAsyncRefresh ();
+	void ApplyDrives (const CDriveArray& drives_array);
 	
 	bool CanChangeTo (int iRow) { return true;};
 	CString  GetPath (int iRow) { return m_Array[iRow].m_Path;};
@@ -75,6 +83,16 @@ public:
 	bool			m_bGetState;
 	CMyLock		m_lock;
 
+private:
+	void RefreshGrid (const std::vector<CString>& selectedPaths,
+	                  const CString& focusPath, int focusCol);
+
+	std::mutex m_WorkerMutex;
+	std::condition_variable m_WorkerCv;
+	std::thread m_WorkerThread;
+	HWND m_hNotifyWnd = NULL;
+	bool m_bRefreshRequested = false;
+	bool m_bStopWorker = false;
 };
 
 extern CDriveViewer gDriveViewer;

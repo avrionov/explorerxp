@@ -276,34 +276,52 @@ void CDirSize::Notify (int msg, WPARAM wp, LPARAM lp)
 		}
 }
 
+void CDirSize::WakeCycler ()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_CyclerMutex);
+		m_bCyclerWake = true;
+	}
+	m_CyclerCv.notify_one();
+}
+
 void CDirSize::Cycler ()
 {
-	static CString path, file;
-	ULONGLONG size, sizeOndisk;
-	bool bShowReady = false;
-	static FILETIME fTime = {0,0};
-	while (true)
-	{
-		if (!IsNotInFOP())
-			return;
+	CString path, file;
+	ULONGLONG size = 0, sizeOndisk = 0;
+	FILETIME fTime = {0, 0};
 
-		if (!m_StackLock.isLocked())
-			if (GetDir (path, file, fTime))
-			{	
-//				TRACE(_T("Cycler GetSizeInternal %s %s\n"), static_cast<LPCWSTR>(path), static_cast<LPCWSTR>(file));
-				GetSizeInternal (path, file, size, sizeOndisk, fTime);
-				bShowReady = false;
+	::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+	while (!m_bStopping.load())
+	{
+		{
+			std::unique_lock<std::mutex> lock(m_CyclerMutex);
+			m_CyclerCv.wait(lock, [this]() {
+				return m_bStopping.load() || m_bCyclerWake;
+			});
+			m_bCyclerWake = false;
+		}
+
+		while (!m_bStopping.load() && IsNotInFOP())
+		{
+			if (!m_StackLock.isLocked())
+			{
+				if (GetDir(path, file, fTime))
+				{
+					GetSizeInternal(path, file, size, sizeOndisk, fTime);
+				}
+				else
+				{
+					break;
+				}
 			}
 			else
 			{
-				if (!bShowReady)
-					bShowReady = true;			
-				TRACE(_T("Cycler Thread Ended\n")); 	
-				return;
-			}		
+				break;
+			}
+		}
 	}
-
-	TRACE(_T("Cycler Thread Ended\n")); 	
 }
 
 
@@ -458,12 +476,23 @@ void CDirSize::Start (HWND hMainWnd)
 		std::lock_guard<std::mutex> lock(m_CollectorMutex);
 		m_hMainWnd = hMainWnd;
 	}
+	if (!m_CyclerThread.joinable()) {
+		m_CyclerThread = std::thread(&CDirSize::Cycler, this);
+	}
 	StartIndexScan();
 }
 
 void CDirSize::Stop ()
 {
 	m_bStopping.store(true);
+	{
+		std::lock_guard<std::mutex> lock(m_CyclerMutex);
+		m_bCyclerWake = true;
+	}
+	m_CyclerCv.notify_all();
+	if (m_CyclerThread.joinable()) {
+		m_CyclerThread.join();
+	}
 	StopUsnWatcher();
 	if (m_ScanThread.joinable()) {
 		m_ScanThread.join();

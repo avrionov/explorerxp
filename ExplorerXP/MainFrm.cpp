@@ -123,6 +123,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CPersistMDIFrame )
 	ON_MESSAGE(WM_EXP_OPENFROMSHELL, OnWmOpenFromShell)	
 	ON_MESSAGE(WM_EXP_INDEX_READY, OnIndexReady)
 	ON_MESSAGE(WM_EXP_USN_CHANGES, OnUsnChanges)
+	ON_MESSAGE(WM_EXP_DRIVES_READY, OnDrivesReady)
 	
 	ON_COMMAND(ID_VIEW_TABSONTOP, OnViewTabsontop)
 	ON_COMMAND(ID_VIEW_TABSONBOTTOM, OnViewTabsonbottom)	
@@ -541,6 +542,7 @@ void CMainFrame::OnDrawClipboard()
 void CMainFrame::OnDestroy() 
 {
 	dirs.Stop ();
+	gDriveViewer.Stop ();
 	
     if ( NULL != m_hNextClipboardViewer )
         ChangeClipboardChain ( m_hNextClipboardViewer );
@@ -741,6 +743,17 @@ LRESULT CMainFrame::OnUsnChanges (WPARAM /*wParam*/, LPARAM lParam)
 	if (pBatch && !pBatch->empty())
 	{
 		dirs.ProcessFsChanges(*pBatch);
+	}
+	return 0;
+}
+
+LRESULT CMainFrame::OnDrivesReady (WPARAM /*wParam*/, LPARAM lParam)
+{
+	std::unique_ptr<CDriveArray> pDrives(
+		reinterpret_cast<CDriveArray*>(lParam));
+	if (pDrives)
+	{
+		gDriveViewer.ApplyDrives(*pDrives);
 	}
 	return 0;
 }

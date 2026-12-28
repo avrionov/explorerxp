@@ -119,23 +119,17 @@ void SetRoot(const TCHAR *root) {
 CImageList *GetSysImageList() { return &gSysImageList.m_ImageList; }
 
 void StartSizeThread() {
-  if (gPool.IsThreadWorking(CYCLER_THREAD))
-    return;
-
   if (!IsNotInFOP())
     return;
 
   if (!dirs.IsStackEmpty()) {
     dirs.SortStack();
-    gPool.StopThread(CYCLER_THREAD); // do a little cleanup first
-    gPool.StartThread(CYCLER_THREAD, &dirs, &CDirSize::Cycler);
-    //	dirs.Init ();
+    dirs.WakeCycler();
   }
 }
 
-void StopSizeThread() { 
-    dirs.ClearStack(); 
-    gPool.StopThread(CYCLER_THREAD);
+void StopSizeThread() {
+  dirs.ClearStack();
 }
 
 bool GetDirSize(const TCHAR *parent_folder, const TCHAR *folder,

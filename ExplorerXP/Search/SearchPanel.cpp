@@ -221,7 +221,13 @@ int CSearchPanel::OnCreate(LPCREATESTRUCT lpCreateStruct) {
   m_CategoryCombo.AddString(_T("Compressed"));
   m_CategoryCombo.AddString(_T("Executable"));
   m_CategoryCombo.AddString(_T("Pictures"));
-  m_CategoryCombo.SetCurSel(0);
+  int savedCategory = static_cast<int>(
+      AfxGetApp()->GetProfileInt(_T("SearchPanel"), _T("Category"), 0));
+  if (savedCategory < 0 ||
+      savedCategory > static_cast<int>(SearchCategory::Pictures)) {
+    savedCategory = 0;
+  }
+  m_CategoryCombo.SetCurSel(savedCategory);
 
   m_List.CreateEx(0,
                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT |
@@ -518,6 +524,10 @@ void CSearchPanel::OnClearSearch() {
 }
 
 void CSearchPanel::OnCategoryChanged() {
+  int sel = m_CategoryCombo.GetCurSel();
+  if (sel >= 0 && sel <= static_cast<int>(SearchCategory::Pictures)) {
+    AfxGetApp()->WriteProfileInt(_T("SearchPanel"), _T("Category"), sel);
+  }
   KillTimer(TIMER_SEARCH_DEBOUNCE);
   RunSearch();
 }

@@ -60,6 +60,7 @@ public:
 	afx_msg LRESULT OnWmOpenFromShell(WPARAM, LPARAM lParam);
 	afx_msg LRESULT OnIndexReady (WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnUsnChanges (WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnDrivesReady (WPARAM wParam, LPARAM lParam);
 	afx_msg void OnActivateApp(BOOL bActive, DWORD hTask);
 // Implementation
 public:

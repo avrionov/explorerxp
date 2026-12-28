@@ -38,34 +38,82 @@ CDriveViewer gDriveViewer;
 CDriveViewer::CDriveViewer() {
 	FillHeader();
 	m_bGetState = false;
+	m_bNeedUpdate = false;
 }
 
 CDriveViewer::~CDriveViewer() {
-
+	Stop();
 }
 
-void CDriveViewer::GetDrives () {	
-	
-	CDriveArray drArray;
-	::GetDrives (drArray);
+void CDriveViewer::Start(HWND hMainWnd) {
+	Stop();
+	{
+		std::lock_guard<std::mutex> lock(m_WorkerMutex);
+		m_hNotifyWnd = hMainWnd;
+		m_bStopWorker = false;
+		m_bRefreshRequested = true;
+	}
+	m_WorkerThread = std::thread([this]() {
+		::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		for (;;) {
+			HWND hWnd = NULL;
+			{
+				std::unique_lock<std::mutex> lock(m_WorkerMutex);
+				m_WorkerCv.wait(lock, [this]() {
+					return m_bStopWorker || m_bRefreshRequested;
+				});
+				if (m_bStopWorker)
+					return;
+				m_bRefreshRequested = false;
+				hWnd = m_hNotifyWnd;
+			}
 
-	setDrives(drArray);
+			CDriveArray drArray;
+			::GetDrives(drArray);
+
+			{
+				std::lock_guard<std::mutex> lock(m_WorkerMutex);
+				if (m_bStopWorker)
+					return;
+				hWnd = m_hNotifyWnd;
+			}
+
+			if (hWnd && ::IsWindow(hWnd)) {
+				auto* pPayload = new CDriveArray(std::move(drArray));
+				if (!::PostMessage(hWnd, WM_EXP_DRIVES_READY, 0,
+				                   reinterpret_cast<LPARAM>(pPayload))) {
+					delete pPayload;
+				}
+			} else {
+				setDrives(drArray);
+			}
+		}
+	});
 }
 
-void CDriveViewer::setDrives(const CDriveArray& drives_array) {
-	CGuard guard(m_lock);
-	m_Array.assign(drives_array.begin(), drives_array.end());
+void CDriveViewer::Stop() {
+	{
+		std::lock_guard<std::mutex> lock(m_WorkerMutex);
+		m_bStopWorker = true;
+		m_hNotifyWnd = NULL;
+	}
+	m_WorkerCv.notify_all();
+	if (m_WorkerThread.joinable()) {
+		m_WorkerThread.join();
+	}
 }
 
-void CDriveViewer::getDrives(CDriveArray& drives_array) {
-  CGuard guard(m_lock);
-  drives_array.assign(m_Array.begin(), m_Array.end());  
+void CDriveViewer::RequestAsyncRefresh() {
+	{
+		std::lock_guard<std::mutex> lock(m_WorkerMutex);
+		if (m_bStopWorker || !m_WorkerThread.joinable())
+			return;
+		m_bRefreshRequested = true;
+	}
+	m_WorkerCv.notify_one();
 }
 
-
-void CDriveViewer::Fill (const TCHAR *root)  {
-
-	// Save selected drive paths and focused cell BEFORE GetDrives() overwrites m_Array.
+void CDriveViewer::ApplyDrives(const CDriveArray& drives_array) {
 	std::vector<CString> selectedPaths;
 	CString focusPath;
 	int focusCol = 0;
@@ -90,9 +138,70 @@ void CDriveViewer::Fill (const TCHAR *root)  {
 		}
 	}
 
-	gPool.StopThread(DRIVES_THREAD);
-	gPool.StartThreadAndWait(DRIVES_THREAD, this, &CDriveViewer::GetDrives);
+	setDrives(drives_array);
 
+	if (m_pGridCtrl) {
+		RefreshGrid(selectedPaths, focusPath, focusCol);
+	}
+}
+
+void CDriveViewer::GetDrives () {	
+	
+	CDriveArray drArray;
+	::GetDrives (drArray);
+
+	setDrives(drArray);
+}
+
+void CDriveViewer::setDrives(const CDriveArray& drives_array) {
+	CGuard guard(m_lock);
+	m_Array.assign(drives_array.begin(), drives_array.end());
+}
+
+void CDriveViewer::getDrives(CDriveArray& drives_array) {
+  CGuard guard(m_lock);
+  drives_array.assign(m_Array.begin(), m_Array.end());  
+}
+
+
+void CDriveViewer::Fill (const TCHAR *root)  {
+	UNREFERENCED_PARAMETER(root);
+
+	std::vector<CString> selectedPaths;
+	CString focusPath;
+	int focusCol = 0;
+
+	if (m_pGridCtrl) {
+		CGuard g(m_lock);
+		int arraySize = static_cast<int>(m_Array.size());
+
+		CCellID focusCell = m_pGridCtrl->GetFocusCell();
+		if (focusCell.row >= 1 && focusCell.row - 1 < arraySize) {
+			focusPath = m_Array[focusCell.row - 1].m_Path;
+			focusCol = max(0, focusCell.col);
+		}
+
+		for (POSITION pos = m_pGridCtrl->m_SelectedCellMap.GetStartPosition(); pos != NULL; ) {
+			DWORD key;
+			CCellID cell;
+			m_pGridCtrl->m_SelectedCellMap.GetNextAssoc(pos, key, (CCellID&)cell);
+			if (cell.col == 0 && cell.row >= 1 && cell.row - 1 < arraySize) {
+				selectedPaths.push_back(m_Array[cell.row - 1].m_Path);
+			}
+		}
+	}
+
+	// Trigger non-blocking refresh on the persistent worker thread
+	RequestAsyncRefresh();
+
+	if (!m_pGridCtrl)
+		return;
+
+	RefreshGrid(selectedPaths, focusPath, focusCol);
+}
+
+void CDriveViewer::RefreshGrid (const std::vector<CString>& selectedPaths,
+                                const CString& focusPath, int focusCol)  {
 	if (!m_pGridCtrl)
 		return;
 
@@ -450,9 +559,8 @@ bool CDriveViewer::GetObjectSize (int iRow, ULONGLONG &size, ULONGLONG &sizeOnDi
 void CDriveViewer::CheckUpdate () {
 
 	if (m_bNeedUpdate) {
-//		TRACE (_T("Check Update Dr Viewer\n"));
-		Fill (EMPTYSTR);
 		m_bNeedUpdate = false;
+		RequestAsyncRefresh();
 	}
 }
 
